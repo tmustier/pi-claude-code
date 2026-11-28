@@ -108,6 +108,9 @@ export class ClaudeStatusCache {
     const cached = this.live.get(key);
     if (cached && cached.expires > Date.now()) return cached.promise;
     const promise = this.probe(env).then((result) => {
+      // A timeout or malformed response is not evidence of logout. Preserve
+      // the last authoritative state and allow the next live check to retry.
+      if (result.diagnostic) throw new Error(result.detail ?? "Claude Code status check failed");
       const status = stored(result);
       this.fresh.set(key, status);
       this.save(key, status);

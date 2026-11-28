@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
+import { stripVTControlCharacters } from "node:util";
 import { spawn, type ChildProcess } from "node:child_process";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
 import { TurnRelay } from "./turn-relay.ts";
@@ -171,9 +172,19 @@ export async function captureProcess(
   env: Record<string, string>,
   signal?: AbortSignal,
   timeoutMs = 20_000,
+  terminal = false,
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   signal?.throwIfAborted();
-  const child = spawnCommand(command, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+  // Recent macOS Claude Code auth status can print its JSON and then hang
+  // while shutting down its terminal renderer when all stdio is piped. BSD
+  // script supplies a controlling terminal without involving a shell. Keep
+  // this specific to status probes; stream-json workers must retain pipes.
+  const useTerminal = terminal && process.platform === "darwin";
+  const child = spawnCommand(
+    useTerminal ? "/usr/bin/script" : command,
+    useTerminal ? ["-q", "/dev/null", command, ...args] : args,
+    { env, detached: useTerminal, stdio: ["ignore", "pipe", "pipe"] },
+  );
   let stdout = "";
   let stderr = "";
   child.stdout?.setEncoding("utf8");
@@ -199,13 +210,14 @@ function outputTail(text: string, limit = 500): string {
   return trimmed.length > limit ? `...${trimmed.slice(-limit)}` : trimmed;
 }
 
-/** Parse the `claude auth status` payload, tolerating leading non-JSON noise. */
+/** Parse status JSON, tolerating terminal setup/cleanup around the payload. */
 function statusPayload(stdout: string): Record<string, unknown> | undefined {
-  const text = stdout.trim();
+  const text = stripVTControlCharacters(stdout).trim();
   if (!text) return undefined;
   const candidates = [text];
   const brace = text.indexOf("{");
-  if (brace > 0) candidates.push(text.slice(brace));
+  const end = text.lastIndexOf("}");
+  if (brace >= 0 && end >= brace) candidates.push(text.slice(brace, end + 1));
   for (const candidate of candidates) {
     try {
       const parsed: unknown = JSON.parse(candidate);
@@ -227,7 +239,7 @@ export async function getClaudeStatus(
 
   let result: { code: number; stdout: string; stderr: string };
   try {
-    result = await captureProcess(command, ["auth", "status"], env, signal);
+    result = await captureProcess(command, ["auth", "status", "--json"], env, signal, undefined, true);
   } catch (error) {
     if (signal?.aborted) throw error;
     const message = error instanceof Error ? error.message : String(error);
@@ -242,7 +254,7 @@ export async function getClaudeStatus(
   }
 
   const payload = statusPayload(result.stdout);
-  if (!payload) {
+  if (!payload || typeof payload.loggedIn !== "boolean") {
     // A launch or CLI failure must not masquerade as a logged-out account.
     const output = outputTail(result.stdout) || outputTail(result.stderr) || "(no output)";
     return {
