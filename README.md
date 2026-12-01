@@ -71,8 +71,8 @@ including a subagent's, fails with what to do (`claude auth login` in a
 terminal; Pi's `/login` does not apply), and Pi shows the same warning at
 startup when your session or settings use these models. The message also says
 when Pi last saw a login, since when it has seen a logout, when macOS last
-changed Claude Code's saved login, and whether the check ran over SSH, where
-macOS hides the login keychain. The status file keeps these times. The models
+changed Claude Code's saved login, and whether macOS is refusing Pi the login
+keychain, as it does over SSH. The status file keeps these times. The models
 leave the list only when Claude Code is not installed.
 
 On macOS, login checks run inside the system `script` utility's temporary

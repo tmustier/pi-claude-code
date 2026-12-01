@@ -27,7 +27,7 @@ is missing. While Claude Code is logged out it still reports the provider as
 configured, so requests reach the worker's login check and fail with
 `loggedOutHelp()` (`src/login-help.ts`): the fix, plus when Pi last saw a login,
 since when it has seen a logout, the macOS keychain item's modification time
-and an SSH warning. Hiding the models instead made Pi report "no API key, use
+and a warning when macOS refuses the process its login keychain (as over SSH). Hiding the models instead made Pi report "no API key, use
 /login" and subagents report an unknown model, neither of which says what to do.
 Pi awaits this check before startup finishes and runs it several times while
 starting, so `check()` goes through a stale-while-revalidate cache
