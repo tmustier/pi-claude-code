@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { claudeStatusKey, runClaudeRequest, type ClaudeStatus } from "../src/claude-cli.ts";
-import { loggedOutHelp, setLoginHistorySource } from "../src/login-help.ts";
+import { keychainBlocked, loggedOutHelp, setLoginHistorySource } from "../src/login-help.ts";
 import { ClaudeStatusCache } from "../src/status-cache.ts";
 
 const LOGGED_IN: ClaudeStatus = { available: true, loggedIn: true, subscription: true, plan: "team", command: "claude" };
@@ -74,7 +74,7 @@ test("a status file from before the history fields still dates the logout", asyn
   assert.equal(cache.history(ENV).loggedOutSince, checkedAt);
 });
 
-test("the logout help gives the fix, the history and the SSH trap", async () => {
+test("the logout help gives the fix and the history", async () => {
   setLoginHistorySource(() => ({
     lastLoggedInAt: Date.UTC(2026, 10, 30, 12, 5, 0),
     loggedOutSince: Date.UTC(2026, 10, 30, 12, 9, 43),
@@ -87,11 +87,13 @@ test("the logout help gives the fix, the history and the SSH trap", async () => 
   assert.match(help, /last saw Claude Code logged in at 2026-11-30T12:05:00Z/u);
   assert.match(help, /logged out since 2026-11-30T12:09:43Z/u);
   assert.match(help, /\/agent\/cache\/claude-code-status\.json/u);
-  assert.doesNotMatch(help, /SSH/u);
+  // SSH variables alone are not the trap: a desktop session can inherit them.
+  const sshVariables = await loggedOutHelp({ ...ENV, CLAUDE_CONFIG_DIR: "/home/test/.claude", SSH_CONNECTION: "1 2 3 4" });
+  assert.equal(/refusing this process the login keychain/u.test(sshVariables), await keychainBlocked());
+});
 
-  const overSsh = await loggedOutHelp({ ...ENV, CLAUDE_CONFIG_DIR: "/home/test/.claude", SSH_CONNECTION: "1 2 3 4" });
-  if (process.platform === "darwin") assert.match(overSsh, /runs over SSH, where macOS blocks the login keychain/u);
-  else assert.doesNotMatch(overSsh, /SSH/u);
+test("the keychain check answers false off macOS and when the keychain is reachable", { skip: process.platform === "darwin" && Boolean(process.env.SSH_CONNECTION) }, async () => {
+  assert.equal(await keychainBlocked(), false);
 });
 
 test("a request with Claude Code logged out fails with the logout help", async (t) => {

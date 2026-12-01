@@ -40,9 +40,18 @@ export function credentialChangedAt(env: Env, timeoutMs = 3_000): Promise<string
   });
 }
 
-/** macOS hides the login keychain from SSH sessions, so Claude Code reports a logout there. */
-export function overSsh(env: Env): boolean {
-  return process.platform === "darwin" && Boolean(env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY);
+/**
+ * Whether macOS refuses this process the login keychain, as it does over SSH;
+ * Claude Code then reports a logout even when it is logged in. Tested directly,
+ * because SSH variables also reach desktop programs started from an SSH session.
+ */
+export function keychainBlocked(timeoutMs = 3_000): Promise<boolean> {
+  if (process.platform !== "darwin") return Promise.resolve(false);
+  return new Promise((resolve) => {
+    execFile("/usr/bin/security", ["show-keychain-info"], { timeout: timeoutMs }, (_error, _stdout, stderr) => {
+      resolve(/User interaction is not allowed/u.test(String(stderr ?? "")));
+    });
+  });
 }
 
 const time = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/u, "Z");
@@ -57,10 +66,10 @@ export async function loggedOutHelp(env: Env): Promise<string> {
     "This provider uses the Claude Code CLI's own login; Pi's /login does not change it.",
     "Fix: run `claude auth login` in a terminal on this computer, then run /claude-code-status in Pi and retry.",
   ];
-  if (overSsh(env)) {
+  if (await keychainBlocked()) {
     lines.push(
-      "This process runs over SSH, where macOS blocks the login keychain, so Claude Code reports logged out here " +
-        "even when it is logged in. Check, and log in, from a terminal on the Mac itself.",
+      "macOS is refusing this process the login keychain (as it does over SSH), so Claude Code reports logged out " +
+        "here even when it is logged in. Check, and log in, from a terminal on the Mac itself.",
     );
   }
   const history = historySource?.(env);
