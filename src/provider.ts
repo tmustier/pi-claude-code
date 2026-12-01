@@ -3,6 +3,7 @@ import { createProvider, type AuthContext, type ProviderEnv } from "@earendil-wo
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { discoverClaudeModels, getClaudeStatus, LOGIN_HINT, POWERSHELL_ENV } from "./claude-cli.ts";
 import { API_ID, CLAUDE_CODE_MODELS, modelFromDiscovery, PROVIDER_ID } from "./model-catalog.ts";
+import { setLoginHistorySource } from "./login-help.ts";
 import { ClaudeStatusCache } from "./status-cache.ts";
 import { streamClaudeCode } from "./stream.ts";
 
@@ -44,6 +45,8 @@ export const claudeStatusCache = new ClaudeStatusCache({
   probe: (env) => getClaudeStatus(env),
 });
 
+setLoginHistorySource((env) => claudeStatusCache.history(env));
+
 /** Run a live status check. Resolves true when Pi was given an out-of-date status. */
 export function revalidateClaudeStatus(): Promise<boolean> {
   return claudeStatusCache.revalidate(claudeCodeEnv());
@@ -71,9 +74,11 @@ export function createClaudeCodeProvider() {
           const providerEnv = await providerEnvironment(ctx);
           lastProviderEnv = providerEnv;
           const status = await claudeStatusCache.check(claudeCodeEnv(), signal);
-          // Only report the provider as configured when Claude Code is
-          // installed and logged in, so Pi hides its models otherwise.
-          if (!status.available || !status.loggedIn) return undefined;
+          // Hide the models only when Claude Code is missing. While it is logged
+          // out they stay listed, so a request (including a subagent's) fails with
+          // the login fix instead of Pi's generic "no API key"/"unknown model".
+          if (!status.available) return undefined;
+          if (!status.loggedIn) return { type: "api_key", source: "Claude Code (not logged in: run `claude auth login`)" };
           return {
             type: status.subscription ? "oauth" : "api_key",
             source: status.subscription ? `Claude Code ${status.plan ?? "subscription"}` : "Claude Code CLI",

@@ -22,8 +22,13 @@ credential files, refresh its tokens, or persist them. Authenticated request
 headers do pass transiently through the local turn relay described below.
 
 The provider has an ambient API-key-style auth method without a login flow. Its
-`check()` runs `claude auth status` and reports the provider as configured only
-when Claude Code is installed and logged in, so Pi hides the models otherwise.
+`check()` runs `claude auth status`. It hides the models only when Claude Code
+is missing. While Claude Code is logged out it still reports the provider as
+configured, so requests reach the worker's login check and fail with
+`loggedOutHelp()` (`src/login-help.ts`): the fix, plus when Pi last saw a login,
+since when it has seen a logout, the macOS keychain item's modification time
+and an SSH warning. Hiding the models instead made Pi report "no API key, use
+/login" and subagents report an unknown model, neither of which says what to do.
 Pi awaits this check before startup finishes and runs it several times while
 starting, so `check()` goes through a stale-while-revalidate cache
 (`src/status-cache.ts`). Concurrent checks share one `claude auth status`
