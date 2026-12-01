@@ -62,10 +62,18 @@ logged in.
 
 To keep startup fast, the extension saves the last logged-in status (not
 credentials) in `~/.pi/agent/cache/claude-code-status.json` and checks the
-real status in the background after Pi starts. After you log out, the models
-disappear from the model list a moment after startup. Failed checks (such as a
-timeout or malformed output) do not overwrite a confirmed login or remove its
-models. Requests still check Claude Code's login before starting a worker.
+real status in the background after Pi starts. Failed checks (such as a
+timeout or malformed output) do not overwrite a confirmed login. Requests still
+check Claude Code's login before starting a worker.
+
+While Claude Code is logged out, its models stay in the model list. A request,
+including a subagent's, fails with what to do (`claude auth login` in a
+terminal; Pi's `/login` does not apply), and Pi shows the same warning at
+startup when your session or settings use these models. The message also says
+when Pi last saw a login, since when it has seen a logout, when macOS last
+changed Claude Code's saved login, and whether the check ran over SSH, where
+macOS hides the login keychain. The status file keeps these times. The models
+leave the list only when Claude Code is not installed.
 
 On macOS, login checks run inside the system `script` utility's temporary
 terminal. This avoids a Claude Code shutdown hang with piped output; conversation

@@ -11,6 +11,7 @@ import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
 import { TurnRelay } from "./turn-relay.ts";
 import { usageCreditsAllowed, usageCreditsChargeError, type RateLimitInfo } from "./billing.ts";
 import { envFlagEnabled } from "./env.ts";
+import { loggedOutHelp } from "./login-help.ts";
 import type { DiscoveredClaudeModel } from "./model-catalog.ts";
 import type {
   AnthropicStreamEvent,
@@ -318,7 +319,8 @@ async function readyClaudeCommand(
   if (!status.available || !status.command) throw new Error(INSTALL_HINT);
   if (!status.loggedIn) {
     readyStatusCache.delete(key);
-    throw new Error(status.detail ?? LOGIN_HINT);
+    // A failed check (timeout, unreadable output) is not a logout; report it as it is.
+    throw new Error(status.diagnostic ? (status.detail ?? LOGIN_HINT) : await loggedOutHelp(env));
   }
   readyStatusCache.set(key, { command: status.command, expires: Date.now() + READY_STATUS_TTL_MS });
   return status.command;

@@ -1,15 +1,18 @@
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { claudeStatusKey, type ClaudeStatus } from "./claude-cli.ts";
+import type { LoginHistory } from "./login-help.ts";
 
 /** The part of a status check that decides whether Pi shows the provider. */
 export type StoredStatus = Pick<ClaudeStatus, "available" | "loggedIn" | "subscription" | "plan">;
 
 type Env = Record<string, string | undefined>;
 
+type StatusEntry = StoredStatus & { checkedAt: number; lastLoggedInAt?: number; loggedOutSince?: number };
+
 interface StatusFile {
   version: 1;
-  entries: Record<string, StoredStatus & { checkedAt: number }>;
+  entries: Record<string, StatusEntry>;
 }
 
 export interface StatusCacheOptions {
@@ -93,6 +96,21 @@ export class ClaudeStatusCache {
     return status;
   }
 
+  /** The latest live result in this process, if a live check has finished. */
+  current(env: Env): StoredStatus | undefined {
+    return this.fresh.get(claudeStatusKey(env));
+  }
+
+  /** When Pi's live checks last saw a login and since when they have seen a logout. */
+  history(env: Env): LoginHistory {
+    const entry = this.readFile()?.entries[claudeStatusKey(env)];
+    return {
+      ...(entry?.lastLoggedInAt ? { lastLoggedInAt: entry.lastLoggedInAt } : {}),
+      ...(entry?.loggedOutSince ? { loggedOutSince: entry.loggedOutSince } : {}),
+      statusFile: this.resolvePath(),
+    };
+  }
+
   /**
    * Run a live check now. Resolves true when it differs from the last status
    * `check()` returned, meaning Pi should check the provider again.
@@ -156,7 +174,25 @@ export class ClaudeStatusCache {
     const temporary = `${path}.${process.pid}.tmp`;
     try {
       const file = this.readFile() ?? { version: 1, entries: {} };
-      file.entries[key] = { ...status, checkedAt: Date.now() };
+      const previous = file.entries[key];
+      const now = Date.now();
+      // Keep when the login was last seen and since when it has been missing, so
+      // a logout can be matched to what happened on the computer at that time.
+      // Entries saved before these fields existed contribute their check time.
+      const lastLoggedInAt = status.loggedIn
+        ? now
+        : (previous?.lastLoggedInAt ?? (previous?.loggedIn ? previous.checkedAt : undefined));
+      const loggedOutSince = status.loggedIn
+        ? undefined
+        : previous && !previous.loggedIn
+          ? (previous.loggedOutSince ?? previous.checkedAt)
+          : now;
+      file.entries[key] = {
+        ...status,
+        checkedAt: now,
+        ...(lastLoggedInAt ? { lastLoggedInAt } : {}),
+        ...(loggedOutSince ? { loggedOutSince } : {}),
+      };
       mkdirSync(dirname(path), { recursive: true });
       writeFileSync(temporary, `${JSON.stringify(file, null, 2)}\n`, { mode: 0o600 });
       renameSync(temporary, path);
