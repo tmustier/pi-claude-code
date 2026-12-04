@@ -358,3 +358,36 @@ test("holds a system message between a tool call and its result without duplicat
   assert.equal(prepared.filter((message) => message.role === "toolResult").length, 1);
   assert.equal((prepared[2] as { isError: boolean }).isError, false);
 });
+
+// From @David-Araripe's comment on earendil-works/pi-claude-code#39: Esc while a tool call is still streaming.
+test("skips a partially streamed aborted turn (thinking + text + empty tool call)", () => {
+  const model = { id: "claude-opus-5-5", api: "claude-code-stream-json", provider: "claude-code", input: ["text"] } as unknown as Model<any>;
+  const turn = (content: AssistantMessage["content"], stopReason: AssistantMessage["stopReason"]): AssistantMessage => ({
+    role: "assistant",
+    api: model.api,
+    provider: "claude-code",
+    model: model.id,
+    content,
+    usage,
+    stopReason,
+    timestamp: 1,
+  });
+  const messages: Message[] = [
+    { role: "user", content: "go", timestamp: 0 },
+    turn([{ type: "text", text: "Checking." }, { type: "toolCall", id: "done", name: "bash", arguments: { command: "ls" } }], "toolUse"),
+    { role: "toolResult", toolCallId: "done", toolName: "bash", content: [{ type: "text", text: "ok" }], isError: false, timestamp: 2 },
+    turn(
+      [
+        { type: "thinking", thinking: "x", thinkingSignature: "sig" },
+        { type: "text", text: "Next I'll…" },
+        { type: "toolCall", id: "partial", name: "bash", arguments: {} },
+      ],
+      "aborted",
+    ),
+    { role: "user", content: "also check the logs", timestamp: 3 },
+  ];
+  const frames = prepareFrames(prepareMessages(messages, model));
+
+  assert.deepEqual(frames.map((frame) => frame.type), ["user", "assistant", "user"]);
+  assert.equal(JSON.stringify(frames).includes("partial"), false);
+});
