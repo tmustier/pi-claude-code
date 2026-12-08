@@ -15,6 +15,7 @@ import {
 } from "../src/claude-cli.ts";
 import type { NativeFrame } from "../src/native-types.ts";
 import { createClaudeCodeProvider } from "../src/provider.ts";
+import { prepareFrames } from "../src/transcript.ts";
 
 type Block = Record<string, unknown>;
 type WireMessage = { role: string; content: unknown };
@@ -176,6 +177,170 @@ test("strips reminder blocks from text-array tool results and keeps Claude Code'
   assert.deepEqual(rewritten[2]?.content, [
     { type: "tool_result", tool_use_id: "t1", content: [text("result"), image] },
   ]);
+});
+
+test("keeps a tool result whose canonical content already has an image scale note", () => {
+  const image = { type: "image", source: { type: "base64", media_type: "image/jpeg", data: "shot" } };
+  const resized = { type: "image", source: { type: "base64", media_type: "image/jpeg", data: "resized" } };
+  const piNote = text(
+    "[Image: original 2818x2398, displayed at 2000x1702. Multiply coordinates by 1.41 to map to original image.]",
+  );
+  const claudeNote = text(
+    "[Image: original 2000x1702, displayed at 1568x1334. Multiply coordinates by 1.28 to map to original image.]",
+  );
+  const result = {
+    type: "tool_result",
+    tool_use_id: "t1",
+    content: [text("Screenshot captured (2818x2398)"), image, piNote],
+  };
+  const frames = framesFor([
+    { role: "user", content: [text("capture")] },
+    { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "surf_screenshot", input: {} }] },
+    { role: "user", content: [result] },
+  ]);
+
+  // Identical content on the wire: must not steal Pi's own scale note and throw "lost a text block".
+  const exactWire = rewrite(
+    [
+      { role: "user", content: [text("capture")] },
+      { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "surf_screenshot", input: {} }] },
+      { role: "user", content: [structuredClone(result)] },
+    ],
+    frames,
+  );
+  assert.deepEqual(exactWire[2]?.content, [result]);
+
+  // Same content on the wire with a trailing reminder: must not duplicate Pi's scale note.
+  const reminderWire = rewrite(
+    [
+      { role: "user", content: [text("capture")] },
+      { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "surf_screenshot", input: {} }] },
+      {
+        role: "user",
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "t1",
+            content: [text("Screenshot captured (2818x2398)"), image, piNote, text(`\n${account}`)],
+          },
+        ],
+      },
+    ],
+    frames,
+  );
+  assert.deepEqual(reminderWire[2]?.content, [result]);
+
+  // If Claude Code also downscales the image and inserts a second scale note on the wire,
+  // keep Claude Code's downscaled image and note alongside Pi's canonical note.
+  const doubleScaledWire = rewrite(
+    [
+      { role: "user", content: [text("capture")] },
+      { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "surf_screenshot", input: {} }] },
+      {
+        role: "user",
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "t1",
+            content: [text("Screenshot captured (2818x2398)"), resized, claudeNote, piNote],
+          },
+        ],
+      },
+    ],
+    frames,
+  );
+  assert.deepEqual(doubleScaledWire[2]?.content, [
+    {
+      type: "tool_result",
+      tool_use_id: "t1",
+      content: [text("Screenshot captured (2818x2398)"), resized, claudeNote, piNote],
+    },
+  ]);
+});
+
+test("lines up a failed tool result that had images with Claude Code's text-only copy", () => {
+  const image = { type: "image" as const, data: "shot", mimeType: "image/png" };
+  const frames = prepareFrames([
+    { role: "user", content: "inspect", timestamp: 1 },
+    {
+      role: "assistant",
+      api: "test",
+      provider: "claude-code",
+      model: "sonnet",
+      content: [{ type: "toolCall", id: "t1", name: "codemode", arguments: {} }],
+      usage: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: "toolUse",
+      timestamp: 2,
+    },
+    {
+      role: "toolResult",
+      toolCallId: "t1",
+      toolName: "codemode",
+      content: [
+        text("Script failed"),
+        text("[Image saved to /tmp/shot.png]"),
+        image,
+        text("Script error: ENOENT"),
+      ] as never,
+      isError: true,
+      timestamp: 3,
+    },
+  ]);
+  const failed = (frames[2]!.message.content as Block[])[0]!;
+  // Claude Code drops images from an error result with array content and joins its text into one block.
+  const asSentByClaudeCode = (block: Block): Block => {
+    if (block.is_error !== true || !Array.isArray(block.content)) return block;
+    const content = block.content as Block[];
+    if (content.every((item) => item.type === "text")) return block;
+    const texts = content.filter((item) => item.type === "text").map((item) => item.text as string);
+    return { ...block, content: texts.length ? [text(texts.join("\n\n"))] : [] };
+  };
+  const wire = [
+    { role: "user", content: [text("inspect")] },
+    structuredClone(frames[1]!.message),
+    { role: "user", content: [asSentByClaudeCode(structuredClone(failed))] },
+  ];
+  assert.deepEqual(withoutMarkers(rewrite(wire, frames)[2]?.content), [failed]);
+  assert.equal(failed.content, "Script failed\n[Image saved to /tmp/shot.png]\nScript error: ENOENT");
+});
+
+test("falls back to Pi's canonical tool result when Claude Code reshapes text around images", () => {
+  const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "a" } };
+  const canonicalResult = {
+    type: "tool_result",
+    tool_use_id: "t1",
+    content: [text("Script failed\n"), text("[Image saved to a.png]"), image, text("Script error")],
+  };
+  const frames = framesFor([
+    { role: "user", content: [text("run")] },
+    { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "run", input: {} }] },
+    { role: "user", content: [canonicalResult] },
+  ]);
+  const rewritten = rewrite(
+    [
+      { role: "user", content: [text("run")] },
+      { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "run", input: {} }] },
+      {
+        role: "user",
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "t1",
+            content: [text("Script failed\n[Image saved to a.png]"), image, text("Script error")],
+          },
+        ],
+      },
+    ],
+    frames,
+  );
+  assert.deepEqual(rewritten[2]?.content, [canonicalResult]);
 });
 
 test("keeps user-authored reminder-like text and ordinary output unchanged", () => {

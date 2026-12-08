@@ -777,11 +777,11 @@ function isImageScaleNote(block: unknown): boolean {
 function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: string): unknown[] {
   const output: unknown[] = [];
   let cursor = 0;
-  for (const block of canonical) {
+  for (const [position, block] of canonical.entries()) {
     if (!isBlock(block)) throw new Error(`Claude Code request has an invalid canonical block in ${where}`);
     const index = wire.findIndex(
-      (candidate, position) =>
-        position >= cursor &&
+      (candidate, wirePosition) =>
+        wirePosition >= cursor &&
         isBlock(candidate) &&
         candidate.type === block.type &&
         (block.type !== "tool_result" || candidate.tool_use_id === block.tool_use_id),
@@ -792,9 +792,27 @@ function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: str
 
     if (block.type === "image") {
       output.push(withoutCacheControl(native));
-      if (isImageScaleNote(wire[cursor])) output.push(withoutCacheControl(wire[cursor++]));
+      // A Pi tool (e.g. surf_screenshot, cua_repl, browser) may already include the
+      // image scale note in canonical history; only claim a wire scale note here if
+      // canonical doesn't carry one next (or if Claude Code added a second note).
+      if (
+        isImageScaleNote(wire[cursor]) &&
+        (!isImageScaleNote(canonical[position + 1]) || isImageScaleNote(wire[cursor + 1]))
+      ) {
+        output.push(withoutCacheControl(wire[cursor++]));
+      }
     } else if (block.type === "tool_result" && Array.isArray(block.content) && Array.isArray(native.content)) {
-      output.push({ ...structuredClone(block), content: alignCanonicalContent(block.content, native.content, where) });
+      let content: unknown[];
+      try {
+        content = alignCanonicalContent(block.content, native.content, where);
+      } catch (error) {
+        if (!(error instanceof Error) || !/lost an? (text|image) block/u.test(error.message)) throw error;
+        // Claude Code reshaped text/images inside this tool result (e.g. merged
+        // adjacent text blocks). Fall back to Pi's canonical content instead of
+        // permanently breaking every later turn in the session.
+        content = structuredClone(block.content);
+      }
+      output.push({ ...structuredClone(block), content });
     } else {
       output.push(structuredClone(block));
     }
