@@ -133,3 +133,105 @@ test("describes relay failures with their error code and nested errors", () => {
   assert.equal(describeFailure(Object.assign(new Error(""), { code: "ECONNRESET" })), "Error (ECONNRESET)");
   assert.equal(describeFailure("nope"), "UnknownError");
 });
+
+test("destroys a hanging upstream request when timeoutMs elapses", async () => {
+  const upstream = http.createServer(async (request) => {
+    for await (const _chunk of request);
+    // Intentionally never respond so the upstream socket times out.
+  });
+  const upstreamPort = await listen(upstream);
+  const relay = new TurnRelay(`http://127.0.0.1:${upstreamPort}`, 100);
+
+  try {
+    const baseUrl = await relay.start();
+    const response = await fetch(`${baseUrl}/v1/messages`, {
+      method: "POST",
+      body: "{}",
+      signal: AbortSignal.timeout(1_000),
+    });
+    assert.equal(response.status, 502);
+    await response.text();
+    await relay.settled();
+
+    assert.equal(relay.status, undefined);
+    assert.equal(relay.upstreamFailed, true);
+    assert.match(relay.failure ?? "", /timed out/);
+  } finally {
+    await relay.close();
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  }
+});
+
+test("destroys a stalled upstream SSE stream when timeoutMs elapses", async () => {
+  const upstream = http.createServer(async (request, response) => {
+    for await (const _chunk of request);
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    const usage = { input_tokens: 2, output_tokens: 0 };
+    response.write(
+      `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "m1", role: "assistant", content: [], usage } })}\n\n`,
+    );
+    // Intentionally stall before message_stop.
+  });
+  const upstreamPort = await listen(upstream);
+  const relay = new TurnRelay(`http://127.0.0.1:${upstreamPort}`, 100);
+
+  try {
+    const baseUrl = await relay.start();
+    const response = await fetch(`${baseUrl}/v1/messages`, {
+      method: "POST",
+      body: "{}",
+      signal: AbortSignal.timeout(1_000),
+    });
+    assert.equal(response.status, 200);
+    try {
+      await response.text();
+    } catch (error) {
+      if ((error as { name?: string })?.name === "TimeoutError") throw error;
+    }
+    await relay.settled();
+
+    assert.equal(relay.status, 200);
+    assert.equal(relay.capture.complete, false);
+    assert.match(relay.failure ?? "", /timed out/);
+  } finally {
+    await relay.close();
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  }
+});
+
+test("passes a generous autoSelectFamilyAttemptTimeout on upstream requests", async () => {
+  const upstream = http.createServer(async (request, response) => {
+    for await (const _chunk of request);
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.end();
+  });
+  const upstreamPort = await listen(upstream);
+  const relay = new TurnRelay(`http://127.0.0.1:${upstreamPort}`, 5_000);
+  const agent = http.globalAgent as unknown as {
+    createConnection: (options: Record<string, unknown>, callback?: unknown) => unknown;
+  };
+  const originalCreateConnection = agent.createConnection;
+  let seenAttemptTimeout: unknown;
+  agent.createConnection = function (options, callback) {
+    seenAttemptTimeout = options.autoSelectFamilyAttemptTimeout;
+    return originalCreateConnection.call(this, options, callback);
+  };
+
+  try {
+    const baseUrl = await relay.start();
+    const response = await fetch(`${baseUrl}/v1/messages`, { method: "POST", body: "{}" });
+    assert.equal(response.status, 200);
+    await response.text();
+    await relay.settled();
+
+    assert.equal(typeof seenAttemptTimeout, "number", "expected autoSelectFamilyAttemptTimeout to be set");
+    assert.ok((seenAttemptTimeout as number) >= 5_000, `expected >= 5000 ms, got ${String(seenAttemptTimeout)}`);
+  } finally {
+    agent.createConnection = originalCreateConnection;
+    await relay.close();
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  }
+});
