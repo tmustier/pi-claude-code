@@ -69,6 +69,40 @@ test("prepares replay frames and groups tool results", () => {
   assert.equal(frames[2]?.shouldQuery, undefined);
 });
 
+test("sends error tool results as text only because Claude Code drops their images", () => {
+  const image = { type: "image" as const, data: "shot", mimeType: "image/png" };
+  const call: AssistantMessage = {
+    role: "assistant",
+    api: "test",
+    provider: "claude-code",
+    model: "sonnet",
+    content: [
+      { type: "toolCall", id: "t1", name: "codemode", arguments: {} },
+      { type: "toolCall", id: "t2", name: "codemode", arguments: {} },
+    ],
+    usage,
+    stopReason: "toolUse",
+    timestamp: 1,
+  };
+  const result = (id: string, isError: boolean): Message => ({
+    role: "toolResult",
+    toolCallId: id,
+    toolName: "codemode",
+    content: [{ type: "text", text: "Output:" }, image, { type: "text", text: "Script error" }],
+    isError,
+    timestamp: 2,
+  });
+  const frames = prepareFrames([
+    { role: "user", content: "inspect", timestamp: 1 },
+    call,
+    result("t1", true),
+    result("t2", false),
+  ]);
+  const [failed, succeeded] = frames[2]!.message.content as Array<{ content: unknown; is_error: boolean }>;
+  assert.deepEqual(failed, { type: "tool_result", tool_use_id: "t1", content: "Output:\nScript error", is_error: true });
+  assert.equal((succeeded!.content as unknown[]).length, 3);
+});
+
 test("replays native signed blocks only while the visible projection is unchanged", () => {
   const assistant: AssistantMessage = {
     role: "assistant",
@@ -303,4 +337,91 @@ test("normalizes foreign tool call ids and drops foreign reasoning before replay
   assert.match(toolUse[1]!.id, /^[a-zA-Z0-9_-]{1,64}$/u);
   assert.equal((frames[2]?.message.content[0] as { tool_use_id: string }).tool_use_id, toolUse[1]!.id);
   assert.deepEqual(messages, original);
+});
+
+test("answers orphaned tool calls and skips aborted turns before replay", () => {
+  const model = { id: "sonnet", api: "claude-code", provider: "claude-code", input: ["text"] } as unknown as Model<any>;
+  const turn = (id: string, stopReason: AssistantMessage["stopReason"]): AssistantMessage => ({
+    role: "assistant",
+    api: "claude-code",
+    provider: "claude-code",
+    model: "sonnet",
+    content: [{ type: "toolCall", id, name: "read", arguments: { path: "a" } }],
+    usage,
+    stopReason,
+    timestamp: 1,
+  });
+  const messages: Message[] = [
+    { role: "user", content: "go", timestamp: 0 },
+    turn("orphan", "toolUse"),
+    { role: "user", content: "never mind", timestamp: 2 },
+    turn("aborted", "aborted"),
+    { role: "user", content: "continue", timestamp: 3 },
+  ];
+  const frames = prepareFrames(prepareMessages(messages, model));
+
+  assert.deepEqual(frames.map((frame) => frame.type), ["user", "assistant", "user"]);
+  const followUp = frames[2]!.message.content as Array<{ type: string; tool_use_id?: string; is_error?: boolean }>;
+  assert.equal(followUp[0]?.type, "tool_result");
+  assert.equal(followUp[0]?.tool_use_id, "orphan");
+  assert.equal(followUp[0]?.is_error, true);
+  assert.equal(JSON.stringify(frames).includes("aborted"), false);
+});
+
+test("holds a system message between a tool call and its result without duplicating the result", () => {
+  const model = { id: "sonnet", api: "claude-code", provider: "claude-code", input: ["text"] } as unknown as Model<any>;
+  const assistant: AssistantMessage = {
+    role: "assistant",
+    api: "claude-code",
+    provider: "claude-code",
+    model: "sonnet",
+    content: [{ type: "toolCall", id: "t1", name: "read", arguments: { path: "a" } }],
+    usage,
+    stopReason: "toolUse",
+    timestamp: 1,
+  };
+  const messages: Message[] = [
+    { role: "user", content: "go", timestamp: 0 },
+    assistant,
+    { role: "system", content: "update", timestamp: 2 },
+    { role: "toolResult", toolCallId: "t1", toolName: "read", content: [{ type: "text", text: "A" }], isError: false, timestamp: 3 },
+  ];
+  const prepared = prepareMessages(messages, model);
+
+  assert.deepEqual(prepared.map((message) => message.role), ["user", "assistant", "toolResult", "system"]);
+  assert.equal(prepared.filter((message) => message.role === "toolResult").length, 1);
+  assert.equal((prepared[2] as { isError: boolean }).isError, false);
+});
+
+// From @David-Araripe's comment on earendil-works/pi-claude-code#39: Esc while a tool call is still streaming.
+test("skips a partially streamed aborted turn (thinking + text + empty tool call)", () => {
+  const model = { id: "claude-opus-5-5", api: "claude-code-stream-json", provider: "claude-code", input: ["text"] } as unknown as Model<any>;
+  const turn = (content: AssistantMessage["content"], stopReason: AssistantMessage["stopReason"]): AssistantMessage => ({
+    role: "assistant",
+    api: model.api,
+    provider: "claude-code",
+    model: model.id,
+    content,
+    usage,
+    stopReason,
+    timestamp: 1,
+  });
+  const messages: Message[] = [
+    { role: "user", content: "go", timestamp: 0 },
+    turn([{ type: "text", text: "Checking." }, { type: "toolCall", id: "done", name: "bash", arguments: { command: "ls" } }], "toolUse"),
+    { role: "toolResult", toolCallId: "done", toolName: "bash", content: [{ type: "text", text: "ok" }], isError: false, timestamp: 2 },
+    turn(
+      [
+        { type: "thinking", thinking: "x", thinkingSignature: "sig" },
+        { type: "text", text: "Next I'll…" },
+        { type: "toolCall", id: "partial", name: "bash", arguments: {} },
+      ],
+      "aborted",
+    ),
+    { role: "user", content: "also check the logs", timestamp: 3 },
+  ];
+  const frames = prepareFrames(prepareMessages(messages, model));
+
+  assert.deepEqual(frames.map((frame) => frame.type), ["user", "assistant", "user"]);
+  assert.equal(JSON.stringify(frames).includes("partial"), false);
 });

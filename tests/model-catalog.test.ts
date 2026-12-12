@@ -60,3 +60,13 @@ test("maps discovered aliases to stable canonical Pi model ids", () => {
   assert.equal(future.id, "claude-future-1");
   assert.equal(future.cost.input, 0);
 });
+
+test("declares the 1-hour cache lifetime Claude Code requests use on both retention tiers", () => {
+  const discovered = [
+    { value: "opus[1m]", resolvedModel: "claude-opus-5-5[1m]", displayName: "Opus", description: "Opus 5.5 with 1M context" },
+    { value: "future", resolvedModel: "claude-future-1", displayName: "Future", description: "A newly available model" },
+  ];
+  for (const model of [...CLAUDE_CODE_MODELS, ...discovered.map(modelFromDiscovery)]) {
+    assert.deepEqual(model.promptCache, { short: 3600, long: 3600 }, model.id);
+  }
+});

@@ -111,6 +111,15 @@ const STRIPPED_REQUEST_HEADERS = new Set([
 
 const STRIPPED_RESPONSE_HEADERS = new Set(["connection", "transfer-encoding", "server", "date"]);
 
+// agent-default (not a user rule): 2026-12-08
+// Node's Happy Eyeballs default (250-500 ms) aborts IPv4 connects before macOS's
+// first 1 s SYN retransmit when IPv6 returns EHOSTUNREACH on IPv4-only Wi-Fi.
+const UPSTREAM_AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT_MS = 5_000;
+
+type UpstreamRequestOptions = https.RequestOptions & {
+  autoSelectFamilyAttemptTimeout?: number;
+};
+
 /**
  * Describe a relay failure without losing what Node puts outside `message`:
  * connection errors carry their reason in `code`, and a connection attempt to
@@ -276,6 +285,7 @@ export class TurnRelay {
     this.sockets.add(response);
 
     let upstreamRequest: http.ClientRequest | undefined;
+    let upstreamResponse: http.IncomingMessage | undefined;
     try {
       let body = await this.readBody(request);
       this.originalRequestBody = Buffer.from(body);
@@ -303,7 +313,7 @@ export class TurnRelay {
 
       const pathPrefix = this.upstream.pathname.replace(/\/$/u, "");
       const transport = this.upstream.protocol === "https:" ? https : http;
-      upstreamRequest = transport.request({
+      const requestOptions: UpstreamRequestOptions = {
         protocol: this.upstream.protocol,
         hostname: this.upstream.hostname,
         port: this.upstream.port || undefined,
@@ -311,10 +321,17 @@ export class TurnRelay {
         path: `${pathPrefix}/v1/messages${requestUrl.search}`,
         headers,
         timeout: this.timeoutMs,
-      });
+        autoSelectFamilyAttemptTimeout: UPSTREAM_AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT_MS,
+      };
+      upstreamRequest = transport.request(requestOptions);
       this.sockets.add(upstreamRequest);
+      upstreamRequest.once("timeout", () => {
+        const error = new Error("Claude Code upstream request timed out");
+        upstreamResponse?.destroy(error);
+        upstreamRequest?.destroy(error);
+      });
 
-      const upstreamResponse = await new Promise<http.IncomingMessage>((resolve, reject) => {
+      upstreamResponse = await new Promise<http.IncomingMessage>((resolve, reject) => {
         upstreamRequest!.once("response", resolve);
         upstreamRequest!.once("error", reject);
         upstreamRequest!.end(body);
@@ -348,6 +365,7 @@ export class TurnRelay {
       else response.destroy();
     } finally {
       if (upstreamRequest) this.sockets.delete(upstreamRequest);
+      if (upstreamResponse) this.sockets.delete(upstreamResponse);
       this.sockets.delete(request);
       this.sockets.delete(response);
       upstreamRequest?.destroy();

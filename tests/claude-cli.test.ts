@@ -15,6 +15,7 @@ import {
 } from "../src/claude-cli.ts";
 import type { NativeFrame } from "../src/native-types.ts";
 import { createClaudeCodeProvider } from "../src/provider.ts";
+import { prepareFrames } from "../src/transcript.ts";
 
 type Block = Record<string, unknown>;
 type WireMessage = { role: string; content: unknown };
@@ -46,6 +47,17 @@ function rewrite(
 }
 
 const withoutMarkers = (value: unknown): unknown => JSON.parse(JSON.stringify(value, (key, child) => (key === "cache_control" ? undefined : child)));
+
+/** Number of cache_control markers anywhere in a value. */
+const count = (value: unknown): number =>
+  Array.isArray(value)
+    ? value.reduce((sum: number, child) => sum + count(child), 0)
+    : value && typeof value === "object"
+      ? Object.entries(value).reduce(
+          (sum: number, [key, child]) => sum + (key === "cache_control" ? 1 : count(child)),
+          0,
+        )
+      : 0;
 
 test("stabilizes Claude Code's native replay reminders and cache breakpoint", () => {
   const initialSystemMessages = [
@@ -123,6 +135,17 @@ test("strips reminders when the first user message carries none (issue #27)", ()
   );
 });
 
+test("accepts a string first user message from a slash-like prompt", () => {
+  const prompt = "/Users/dan/Downloads/video.mp4\nfigure out my equiv";
+  const canonical = [
+    { role: "user", content: [text(prompt)] },
+    { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "read", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "result" }] },
+  ];
+  const wire = [{ role: "user", content: prompt }, ...canonical.slice(1)];
+  assert.deepEqual(withoutMarkers(rewrite(wire, framesFor(canonical))), canonical);
+});
+
 test("strips reminder tails from tool results whatever their separator or subset", () => {
   const canonicalResult = { type: "tool_result", tool_use_id: "t1", content: "result" };
   const frames = framesFor([
@@ -176,6 +199,170 @@ test("strips reminder blocks from text-array tool results and keeps Claude Code'
   assert.deepEqual(rewritten[2]?.content, [
     { type: "tool_result", tool_use_id: "t1", content: [text("result"), image] },
   ]);
+});
+
+test("keeps a tool result whose canonical content already has an image scale note", () => {
+  const image = { type: "image", source: { type: "base64", media_type: "image/jpeg", data: "shot" } };
+  const resized = { type: "image", source: { type: "base64", media_type: "image/jpeg", data: "resized" } };
+  const piNote = text(
+    "[Image: original 2818x2398, displayed at 2000x1702. Multiply coordinates by 1.41 to map to original image.]",
+  );
+  const claudeNote = text(
+    "[Image: original 2000x1702, displayed at 1568x1334. Multiply coordinates by 1.28 to map to original image.]",
+  );
+  const result = {
+    type: "tool_result",
+    tool_use_id: "t1",
+    content: [text("Screenshot captured (2818x2398)"), image, piNote],
+  };
+  const frames = framesFor([
+    { role: "user", content: [text("capture")] },
+    { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "surf_screenshot", input: {} }] },
+    { role: "user", content: [result] },
+  ]);
+
+  // Identical content on the wire: must not steal Pi's own scale note and throw "lost a text block".
+  const exactWire = rewrite(
+    [
+      { role: "user", content: [text("capture")] },
+      { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "surf_screenshot", input: {} }] },
+      { role: "user", content: [structuredClone(result)] },
+    ],
+    frames,
+  );
+  assert.deepEqual(exactWire[2]?.content, [result]);
+
+  // Same content on the wire with a trailing reminder: must not duplicate Pi's scale note.
+  const reminderWire = rewrite(
+    [
+      { role: "user", content: [text("capture")] },
+      { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "surf_screenshot", input: {} }] },
+      {
+        role: "user",
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "t1",
+            content: [text("Screenshot captured (2818x2398)"), image, piNote, text(`\n${account}`)],
+          },
+        ],
+      },
+    ],
+    frames,
+  );
+  assert.deepEqual(reminderWire[2]?.content, [result]);
+
+  // If Claude Code also downscales the image and inserts a second scale note on the wire,
+  // keep Claude Code's downscaled image and note alongside Pi's canonical note.
+  const doubleScaledWire = rewrite(
+    [
+      { role: "user", content: [text("capture")] },
+      { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "surf_screenshot", input: {} }] },
+      {
+        role: "user",
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "t1",
+            content: [text("Screenshot captured (2818x2398)"), resized, claudeNote, piNote],
+          },
+        ],
+      },
+    ],
+    frames,
+  );
+  assert.deepEqual(doubleScaledWire[2]?.content, [
+    {
+      type: "tool_result",
+      tool_use_id: "t1",
+      content: [text("Screenshot captured (2818x2398)"), resized, claudeNote, piNote],
+    },
+  ]);
+});
+
+test("lines up a failed tool result that had images with Claude Code's text-only copy", () => {
+  const image = { type: "image" as const, data: "shot", mimeType: "image/png" };
+  const frames = prepareFrames([
+    { role: "user", content: "inspect", timestamp: 1 },
+    {
+      role: "assistant",
+      api: "test",
+      provider: "claude-code",
+      model: "sonnet",
+      content: [{ type: "toolCall", id: "t1", name: "codemode", arguments: {} }],
+      usage: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: "toolUse",
+      timestamp: 2,
+    },
+    {
+      role: "toolResult",
+      toolCallId: "t1",
+      toolName: "codemode",
+      content: [
+        text("Script failed"),
+        text("[Image saved to /tmp/shot.png]"),
+        image,
+        text("Script error: ENOENT"),
+      ] as never,
+      isError: true,
+      timestamp: 3,
+    },
+  ]);
+  const failed = (frames[2]!.message.content as Block[])[0]!;
+  // Claude Code drops images from an error result with array content and joins its text into one block.
+  const asSentByClaudeCode = (block: Block): Block => {
+    if (block.is_error !== true || !Array.isArray(block.content)) return block;
+    const content = block.content as Block[];
+    if (content.every((item) => item.type === "text")) return block;
+    const texts = content.filter((item) => item.type === "text").map((item) => item.text as string);
+    return { ...block, content: texts.length ? [text(texts.join("\n\n"))] : [] };
+  };
+  const wire = [
+    { role: "user", content: [text("inspect")] },
+    structuredClone(frames[1]!.message),
+    { role: "user", content: [asSentByClaudeCode(structuredClone(failed))] },
+  ];
+  assert.deepEqual(withoutMarkers(rewrite(wire, frames)[2]?.content), [failed]);
+  assert.equal(failed.content, "Script failed\n[Image saved to /tmp/shot.png]\nScript error: ENOENT");
+});
+
+test("falls back to Pi's canonical tool result when Claude Code reshapes text around images", () => {
+  const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "a" } };
+  const canonicalResult = {
+    type: "tool_result",
+    tool_use_id: "t1",
+    content: [text("Script failed\n"), text("[Image saved to a.png]"), image, text("Script error")],
+  };
+  const frames = framesFor([
+    { role: "user", content: [text("run")] },
+    { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "run", input: {} }] },
+    { role: "user", content: [canonicalResult] },
+  ]);
+  const rewritten = rewrite(
+    [
+      { role: "user", content: [text("run")] },
+      { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "run", input: {} }] },
+      {
+        role: "user",
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "t1",
+            content: [text("Script failed\n[Image saved to a.png]"), image, text("Script error")],
+          },
+        ],
+      },
+    ],
+    frames,
+  );
+  assert.deepEqual(rewritten[2]?.content, [canonicalResult]);
 });
 
 test("keeps user-authored reminder-like text and ordinary output unchanged", () => {
@@ -314,19 +501,152 @@ test("keeps one breakpoint in a pre-marked multi-block final message (issue #10)
       [],
     ).toString("utf8"),
   );
-  const count = (value: unknown): number =>
-    Array.isArray(value)
-      ? value.reduce((sum: number, child) => sum + count(child), 0)
-      : value && typeof value === "object"
-        ? Object.entries(value).reduce(
-            (sum: number, [key, child]) => sum + (key === "cache_control" ? 1 : count(child)),
-            0,
-          )
-        : 0;
   assert.ok(count(rewritten) <= 4, `found ${count(rewritten)} cache_control markers`);
   const final = rewritten.messages.at(-1).content as Array<Record<string, unknown>>;
   assert.equal(final[0]?.cache_control, undefined);
   assert.deepEqual(final.at(-1)?.cache_control, marker);
+});
+
+type WirePayload = { tools?: Block[]; system?: Block[]; messages: WireMessage[] };
+
+function rewritePayload(
+  body: WirePayload,
+  frames: NativeFrame[],
+  initialSystemMessages?: unknown[],
+  injections?: Parameters<typeof rewriteInitialRequest>[3],
+): WirePayload {
+  const output = rewriteInitialRequest(Buffer.from(JSON.stringify(body)), frames, initialSystemMessages, injections);
+  return JSON.parse(output.toString("utf8")) as WirePayload;
+}
+
+test("keeps four breakpoints when a system update trails the last user message", () => {
+  // A Pi system-prompt update recorded just before the newest user message
+  // becomes a trailing system message after Claude Code's marked last user.
+  const marker = { type: "ephemeral", ttl: "1h" };
+  const canonical = [
+    { role: "user", content: [text("inspect")] },
+    { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "mcp__pi__read", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "one" }] },
+    { role: "assistant", content: [{ type: "tool_use", id: "t2", name: "mcp__pi__read", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t2", content: "two" }] },
+    { role: "assistant", content: [{ type: "tool_use", id: "t3", name: "mcp__pi__read", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t3", content: "three" }] },
+    { role: "assistant", content: [text("done")] },
+    { role: "user", content: [text("follow up")] },
+  ];
+  const wire = structuredClone(canonical) as WireMessage[];
+  wire.splice(1, 0, { role: "system", content: [text("environment")] });
+  wire.at(-1)!.content = [text(account), { ...text("follow up"), cache_control: marker }];
+  const rewritten = rewritePayload(
+    {
+      tools: [{ name: "mcp__pi__read", input_schema: { type: "object" }, cache_control: marker }],
+      system: [
+        { type: "text", text: "identity", cache_control: marker },
+        { type: "text", text: "prompt", cache_control: marker },
+      ],
+      messages: wire,
+    },
+    framesFor(canonical),
+    [{ role: "system", content: [{ type: "text", text: "environment", cache_control: marker }] }],
+    [{ beforeAssistant: null, content: [text("system prompt section updated")] }],
+  );
+
+  assert.ok(count(rewritten) <= 4, `found ${count(rewritten)} cache_control markers`);
+  assert.equal(rewritten.messages.at(-1)?.role, "system");
+  assert.deepEqual((rewritten.messages.at(-1)?.content as Block[]).at(-1)?.cache_control, marker);
+  const users = rewritten.messages.filter((message) => message.role === "user");
+  assert.equal(count(users.at(-1)), 0);
+  assert.deepEqual(
+    withoutMarkers(rewritten.messages.filter((message) => message.role !== "system")),
+    canonical,
+  );
+});
+
+test("never emits more than four breakpoints across replay shapes", () => {
+  const marker = { type: "ephemeral", ttl: "1h" };
+  let checked = 0;
+  for (const userCount of [1, 2, 3, 5]) {
+    for (const nativeMarker of ["none", "last user", "trailing system", "both"]) {
+      for (const trailingInjection of [false, true]) {
+        for (const assistantInjection of [false, true]) {
+          for (const withInitial of [false, true]) {
+            for (const withInjections of [false, true]) {
+              for (const toolMarker of [false, true]) {
+                for (const systemMarkers of [1, 2]) {
+                  // Not constructible: no assistant to inject before, or
+                  // injections without an injections argument.
+                  if (assistantInjection && userCount < 2) continue;
+                  if (!withInjections && (trailingInjection || assistantInjection)) continue;
+
+                  const canonical: WireMessage[] = [{ role: "user", content: [text("inspect")] }];
+                  for (let turn = 1; turn < userCount; turn++) {
+                    const id = `t${turn}`;
+                    canonical.push(
+                      { role: "assistant", content: [{ type: "tool_use", id, name: "mcp__pi__read", input: {} }] },
+                      { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: `result ${turn}` }] },
+                    );
+                  }
+                  const wire = structuredClone(canonical);
+                  wire.splice(1, 0, { role: "system", content: [text("environment")] });
+                  if (nativeMarker === "last user" || nativeMarker === "both") {
+                    const last = wire.findLast((message) => message.role === "user")!.content as Block[];
+                    last[last.length - 1] = { ...last.at(-1)!, cache_control: marker };
+                  }
+                  if (nativeMarker === "trailing system" || nativeMarker === "both") {
+                    wire.push({ role: "system", content: [{ ...text("token reminder"), cache_control: marker }] });
+                  }
+                  const injections = withInjections
+                    ? [
+                        ...(assistantInjection ? [{ beforeAssistant: 0, content: [text("tools changed")] }] : []),
+                        ...(trailingInjection ? [{ beforeAssistant: null, content: [text("prompt updated")] }] : []),
+                      ]
+                    : undefined;
+                  const system = [
+                    { type: "text", text: "identity", ...(systemMarkers === 2 ? { cache_control: marker } : {}) },
+                    { type: "text", text: "prompt", cache_control: marker },
+                  ];
+                  const shape = JSON.stringify({
+                    userCount,
+                    nativeMarker,
+                    trailingInjection,
+                    assistantInjection,
+                    withInitial,
+                    withInjections,
+                    toolMarker,
+                    systemMarkers,
+                  });
+
+                  const rewritten = rewritePayload(
+                    {
+                      tools: [
+                        { name: "mcp__pi__read", input_schema: { type: "object" }, ...(toolMarker ? { cache_control: marker } : {}) },
+                      ],
+                      system,
+                      messages: wire,
+                    },
+                    framesFor(canonical),
+                    withInitial ? [{ role: "system", content: [{ ...text("environment"), cache_control: marker }] }] : undefined,
+                    injections,
+                  );
+                  assert.ok(count(rewritten) <= 4, `${shape}: found ${count(rewritten)} cache_control markers`);
+                  if (withInitial || withInjections) {
+                    assert.deepEqual((rewritten.messages.at(-1)?.content as Block[]).at(-1)?.cache_control, marker, shape);
+                  }
+                  assert.deepEqual(
+                    withoutMarkers(rewritten.messages.filter((message) => message.role !== "system")),
+                    canonical,
+                    shape,
+                  );
+                  checked += 1;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  assert.equal(checked, 576, "every constructible shape is checked");
 });
 
 const userFrame = (text: string) => ({

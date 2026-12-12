@@ -6,6 +6,10 @@ export const API_ID = "claude-code-stream-json";
 
 export type ClaudeCodeModel = Model<typeof API_ID>;
 
+/** Every request carries 1-hour cache breakpoints (`ttl: "1h"` in claude-cli.ts) whatever
+ * Pi's retention tier, so Pi's cache warmer must not refresh on the 5-minute schedule. */
+const PROMPT_CACHE = { short: 3600, long: 3600 };
+
 export interface DiscoveredClaudeModel {
   value: string;
   resolvedModel?: string;
@@ -112,6 +116,7 @@ function fallbackModel(info: DiscoveredClaudeModel, id: string): ClaudeCodeModel
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: /\b1M context\b/iu.test(info.description) ? 1_000_000 : 200_000,
     maxTokens: 64_000,
+    promptCache: PROMPT_CACHE,
   };
 }
 
@@ -130,6 +135,7 @@ function fromBuiltin(info: DiscoveredClaudeModel, id: string, builtin: Model<"an
     api: API_ID,
     provider: PROVIDER_ID,
     baseUrl: "process://claude-code",
+    promptCache: PROMPT_CACHE,
   };
 }
 

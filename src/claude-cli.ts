@@ -736,18 +736,50 @@ function setReplayCacheBreakpoints(messages: NativeRequestMessage[]): void {
   const userIndexes = messages
     .map((message, index) => (message.role === "user" ? index : -1))
     .filter((index) => index >= 0);
-  if (userIndexes.length >= 3) {
-    // Claude permits four cache breakpoints. Its two system-prompt markers
-    // consume half of them, so once a prior queried user exists, move the
-    // native environment marker to that exact previous query boundary. This
-    // avoids relying on automatic lookback (notably unreliable with images).
-    for (const message of messages) {
-      if (message.role === "system") message.content = withoutCacheControl(message.content);
-    }
-    setCacheBreakpoint(messages[userIndexes.at(-2)!]!);
+  // Claude permits four cache breakpoints. Its system prompt and tools take
+  // two, so once a prior queried user exists, move the native environment
+  // marker to that exact previous query boundary. This avoids relying on
+  // automatic lookback (notably unreliable with images).
+  const boundary = userIndexes.length >= 3 ? userIndexes.at(-2)! : undefined;
+  const kept = new Set<number>(boundary === undefined ? [] : [boundary]);
+  if (boundary === undefined) {
+    for (let index = 1; messages[index]?.role === "system"; index++) kept.add(index);
   }
+  // Every other marker goes, e.g. Claude Code's on the last user message once
+  // a trailing system message follows it.
+  messages.forEach((message, index) => {
+    if (!kept.has(index)) message.content = withoutCacheControl(message.content);
+  });
+  if (boundary !== undefined) setCacheBreakpoint(messages[boundary]!);
   const final = messages.at(-1);
   if (final) setCacheBreakpoint(final);
+}
+
+const MAX_CACHE_BREAKPOINTS = 4;
+
+function countCacheControl(value: unknown): number {
+  if (Array.isArray(value)) return value.reduce((sum: number, child) => sum + countCacheControl(child), 0);
+  if (!value || typeof value !== "object") return 0;
+  return Object.entries(value).reduce(
+    (sum: number, [key, child]) => sum + (key === "cache_control" ? 1 : countCacheControl(child)),
+    0,
+  );
+}
+
+/**
+ * Last guard: more than four markers is a 400 that kills the turn, while a
+ * dropped marker only costs cache reuse. Drop message markers oldest first,
+ * keeping the final message's.
+ */
+function capCacheBreakpoints(payload: { tools?: unknown; system?: unknown; messages?: NativeRequestMessage[] }): void {
+  const messages = payload.messages ?? [];
+  let total = countCacheControl([payload.tools, payload.system, messages]);
+  for (let index = 0; index < messages.length - 1 && total > MAX_CACHE_BREAKPOINTS; index++) {
+    const markers = countCacheControl(messages[index]);
+    if (!markers) continue;
+    messages[index] = withoutCacheControl(messages[index]) as NativeRequestMessage;
+    total -= markers;
+  }
 }
 
 type ContentBlock = Record<string, unknown>;
@@ -777,11 +809,11 @@ function isImageScaleNote(block: unknown): boolean {
 function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: string): unknown[] {
   const output: unknown[] = [];
   let cursor = 0;
-  for (const block of canonical) {
+  for (const [position, block] of canonical.entries()) {
     if (!isBlock(block)) throw new Error(`Claude Code request has an invalid canonical block in ${where}`);
     const index = wire.findIndex(
-      (candidate, position) =>
-        position >= cursor &&
+      (candidate, wirePosition) =>
+        wirePosition >= cursor &&
         isBlock(candidate) &&
         candidate.type === block.type &&
         (block.type !== "tool_result" || candidate.tool_use_id === block.tool_use_id),
@@ -792,9 +824,27 @@ function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: str
 
     if (block.type === "image") {
       output.push(withoutCacheControl(native));
-      if (isImageScaleNote(wire[cursor])) output.push(withoutCacheControl(wire[cursor++]));
+      // A Pi tool (e.g. surf_screenshot, cua_repl, browser) may already include the
+      // image scale note in canonical history; only claim a wire scale note here if
+      // canonical doesn't carry one next (or if Claude Code added a second note).
+      if (
+        isImageScaleNote(wire[cursor]) &&
+        (!isImageScaleNote(canonical[position + 1]) || isImageScaleNote(wire[cursor + 1]))
+      ) {
+        output.push(withoutCacheControl(wire[cursor++]));
+      }
     } else if (block.type === "tool_result" && Array.isArray(block.content) && Array.isArray(native.content)) {
-      output.push({ ...structuredClone(block), content: alignCanonicalContent(block.content, native.content, where) });
+      let content: unknown[];
+      try {
+        content = alignCanonicalContent(block.content, native.content, where);
+      } catch (error) {
+        if (!(error instanceof Error) || !/lost an? (text|image) block/u.test(error.message)) throw error;
+        // Claude Code reshaped text/images inside this tool result (e.g. merged
+        // adjacent text blocks). Fall back to Pi's canonical content instead of
+        // permanently breaking every later turn in the session.
+        content = structuredClone(block.content);
+      }
+      output.push({ ...structuredClone(block), content });
     } else {
       output.push(structuredClone(block));
     }
@@ -879,9 +929,14 @@ export function rewriteInitialRequest(
   const payload = JSON.parse(body.toString("utf8")) as {
     messages?: NativeRequestMessage[];
     system?: unknown;
+    tools?: unknown;
   };
   let messages = payload.messages;
   const first = messages?.[0];
+  // Claude Code sends a plain string when the prompt looks like a slash command ("/Users/...").
+  if (first?.role === "user" && typeof first.content === "string") {
+    first.content = [{ type: "text", text: first.content }];
+  }
   if (first?.role !== "user" || !Array.isArray(first.content)) {
     throw new Error("Claude Code request is missing its initial user message");
   }
@@ -908,6 +963,7 @@ export function rewriteInitialRequest(
     normalizeLeadingSystemCache(payload.system);
   }
   if (initialSystemMessages?.length || nativeSystemInjections) setReplayCacheBreakpoints(messages!);
+  capCacheBreakpoints(payload);
 
   return Buffer.from(JSON.stringify(payload));
 }
