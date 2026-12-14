@@ -66,6 +66,8 @@ export interface RunClaudeInput {
   betas?: string[];
   onEvent?: (event: AnthropicStreamEvent) => void;
   disablePromptCaching?: boolean;
+  /** Put the last breakpoint before the final user block, so a side question reads the parent's cache without writing itself. */
+  cacheReadPrefix?: boolean;
   /** Pi session whose linear continuation may reuse a warm Claude process. */
   sessionId?: string;
 }
@@ -756,6 +758,34 @@ function setReplayCacheBreakpoints(messages: NativeRequestMessage[]): void {
   if (final) setCacheBreakpoint(final);
 }
 
+/** Anthropic rejects cache_control on thinking blocks. */
+const UNMARKABLE_BLOCK_TYPES = new Set(["thinking", "redacted_thinking"]);
+
+/**
+ * Move the final breakpoint off a side request's own question (the last block
+ * of the last user message) onto the block before it, which ends the prefix
+ * the parent conversation already cached.
+ */
+function setPrefixCacheBreakpoint(messages: NativeRequestMessage[]): number | undefined {
+  const questionMessage = messages.findLastIndex((message) => message.role === "user");
+  if (questionMessage < 0) return undefined;
+  for (const message of messages.slice(questionMessage + 1)) message.content = withoutCacheControl(message.content);
+  const question = messages[questionMessage]!.content as unknown[];
+  delete (question.at(-1) as ContentBlock).cache_control;
+
+  for (let index = questionMessage; index >= 0; index--) {
+    const content = messages[index]!.content;
+    if (!Array.isArray(content)) continue;
+    const blocks = index === questionMessage ? content.slice(0, -1) : content;
+    const prefixEnd = blocks.findLast((block) => isBlock(block) && !UNMARKABLE_BLOCK_TYPES.has(String(block.type)));
+    if (isBlock(prefixEnd)) {
+      prefixEnd.cache_control = { type: "ephemeral", ttl: "1h" };
+      return index;
+    }
+  }
+  return undefined;
+}
+
 const MAX_CACHE_BREAKPOINTS = 4;
 
 function countCacheControl(value: unknown): number {
@@ -772,10 +802,13 @@ function countCacheControl(value: unknown): number {
  * dropped marker only costs cache reuse. Drop message markers oldest first,
  * keeping the final message's.
  */
-function capCacheBreakpoints(payload: { tools?: unknown; system?: unknown; messages?: NativeRequestMessage[] }): void {
+function capCacheBreakpoints(
+  payload: { tools?: unknown; system?: unknown; messages?: NativeRequestMessage[] },
+  keepFrom = (payload.messages?.length ?? 0) - 1,
+): void {
   const messages = payload.messages ?? [];
   let total = countCacheControl([payload.tools, payload.system, messages]);
-  for (let index = 0; index < messages.length - 1 && total > MAX_CACHE_BREAKPOINTS; index++) {
+  for (let index = 0; index < keepFrom && total > MAX_CACHE_BREAKPOINTS; index++) {
     const markers = countCacheControl(messages[index]);
     if (!markers) continue;
     messages[index] = withoutCacheControl(messages[index]) as NativeRequestMessage;
@@ -927,6 +960,7 @@ export function rewriteInitialRequest(
   initialSystemMessages: unknown[] | undefined,
   nativeSystemInjections?: NativeSystemInjection[],
   disablePromptCaching?: boolean,
+  cacheReadPrefix?: boolean,
 ): Buffer {
   const payload = JSON.parse(body.toString("utf8")) as {
     cache_control?: unknown;
@@ -976,7 +1010,12 @@ export function rewriteInitialRequest(
     }
   } else {
     if (initialSystemMessages?.length || nativeSystemInjections) setReplayCacheBreakpoints(messages!);
-    capCacheBreakpoints(payload);
+    if (cacheReadPrefix) {
+      // Keep the prefix marker, which may sit in a message before the question.
+      capCacheBreakpoints(payload, setPrefixCacheBreakpoint(messages!) ?? messages!.length - 1);
+    } else {
+      capCacheBreakpoints(payload);
+    }
   }
 
   return Buffer.from(JSON.stringify(payload));
@@ -1220,7 +1259,12 @@ class ClaudeProcess {
     this.relay.beginTurn(
       deliver,
       (body) => rewriteInitialRequest(
-        body, input.frames, input.initialSystemMessages, input.nativeSystemInjections, input.disablePromptCaching,
+        body,
+        input.frames,
+        input.initialSystemMessages,
+        input.nativeSystemInjections,
+        input.disablePromptCaching,
+        input.cacheReadPrefix,
       ),
       input.betas,
     );

@@ -327,10 +327,13 @@ export function normalizeError(error: unknown): string {
   return message;
 }
 
+/** Side requests (e.g. You Should Know) pass `cacheReadPrefix: true` to read the parent's cache without writing their own question. */
+export type ClaudeCodeStreamOptions = SimpleStreamOptions & { cacheReadPrefix?: boolean };
+
 export function streamClaudeCode(
   model: Model<any>,
   sourceContext: TranscriptContext,
-  options?: SimpleStreamOptions,
+  options?: ClaudeCodeStreamOptions,
 ): AssistantMessageEventStream {
   const stream = createAssistantMessageEventStream();
   const output: AssistantMessage = {
@@ -384,6 +387,7 @@ export function streamClaudeCode(
         nativeSystemInjections: nativeTranscript?.systemInjections,
         betas: nativeTranscript ? [NATIVE_TOOL_CHANGES_BETA] : undefined,
         disablePromptCaching: options?.cacheRetention === "none",
+        cacheReadPrefix: options?.cacheReadPrefix === true,
         sessionId: options?.cacheRetention === "none" ? undefined : options?.sessionId,
         onEvent: (event) => translator.event(event),
       });

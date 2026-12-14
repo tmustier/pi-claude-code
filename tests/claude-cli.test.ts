@@ -84,6 +84,67 @@ test("uncached turns remove Claude Code and replay breakpoints without changing 
   });
 });
 
+test("cacheReadPrefix marks the parent prefix instead of the side question", () => {
+  const marker = { type: "ephemeral", ttl: "1h" };
+  const schema = { type: "object", properties: { cache_control: { type: "string" } } };
+  const toolInput = { cache_control: "argument" };
+  const canonical = [
+    { role: "user", content: [text("inspect")] },
+    {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "plan", signature: "sig" },
+        { type: "tool_use", id: "t1", name: "mcp__pi__read", input: toolInput },
+      ],
+    },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "file" }, text("side question")] },
+  ];
+  const wire = structuredClone(canonical) as WireMessage[];
+  wire.splice(1, 0, { role: "system", content: [text("environment")] });
+  (wire.at(-1)!.content as Block[]).push({ ...text(account), cache_control: marker });
+  wire.push({ role: "system", content: [{ ...text("date reminder"), cache_control: marker }] });
+  const body = {
+    tools: [{ name: "mcp__pi__read", input_schema: schema, cache_control: marker }],
+    system: [{ ...text("prompt"), cache_control: marker }],
+    messages: wire,
+  };
+  const initial = [{ role: "system", content: [{ ...text("environment"), cache_control: marker }] }];
+  const prefixed = JSON.parse(
+    rewriteInitialRequest(Buffer.from(JSON.stringify(body)), framesFor(canonical), initial, undefined, false, true)
+      .toString("utf8"),
+  ) as WirePayload;
+
+  const question = prefixed.messages.findLast((message) => message.role === "user")!.content as Block[];
+  assert.deepEqual(question, [
+    { type: "tool_result", tool_use_id: "t1", content: "file", cache_control: marker },
+    text("side question"),
+  ]);
+  assert.equal(count(prefixed.messages.at(-1)), 0);
+  assert.ok(count(prefixed) <= 4, `found ${count(prefixed)} cache_control markers`);
+  assert.deepEqual(prefixed.tools, body.tools);
+
+  // A question in its own message marks the end of the previous message, skipping thinking.
+  const own = [canonical[0]!, canonical[1]!, { role: "user", content: [text("side question")] }];
+  const ownPayload = JSON.parse(
+    rewriteInitialRequest(Buffer.from(JSON.stringify({ messages: structuredClone(own) })), framesFor(own), undefined, undefined, false, true)
+      .toString("utf8"),
+  ) as WirePayload;
+  const toolUse = (ownPayload.messages[1]!.content as Block[])[1]!;
+  assert.deepEqual(toolUse.cache_control, marker);
+  assert.deepEqual(toolUse.input, toolInput);
+  assert.equal(count(ownPayload.messages[0]) + count(ownPayload.messages[2]), 0);
+
+  // Without the option the question keeps the final breakpoint; uncaching still wins.
+  const normal = JSON.parse(
+    rewriteInitialRequest(Buffer.from(JSON.stringify(body)), framesFor(canonical), initial).toString("utf8"),
+  ) as WirePayload;
+  assert.deepEqual((normal.messages.at(-1)!.content as Block[]).at(-1)?.cache_control, marker);
+  assert.equal(count((normal.messages.findLast((message) => message.role === "user")!.content as Block[])[0]), 0);
+  const uncached = (prefix: boolean) =>
+    rewriteInitialRequest(Buffer.from(JSON.stringify(body)), framesFor(canonical), initial, undefined, true, prefix).toString("utf8");
+  assert.equal(uncached(true), uncached(false));
+});
+
 test("stabilizes Claude Code's native replay reminders and cache breakpoint", () => {
   const initialSystemMessages = [
     {
@@ -539,8 +600,11 @@ function rewritePayload(
   frames: NativeFrame[],
   initialSystemMessages?: unknown[],
   injections?: Parameters<typeof rewriteInitialRequest>[3],
+  cacheReadPrefix?: boolean,
 ): WirePayload {
-  const output = rewriteInitialRequest(Buffer.from(JSON.stringify(body)), frames, initialSystemMessages, injections);
+  const output = rewriteInitialRequest(
+    Buffer.from(JSON.stringify(body)), frames, initialSystemMessages, injections, false, cacheReadPrefix,
+  );
   return JSON.parse(output.toString("utf8")) as WirePayload;
 }
 
@@ -662,6 +726,27 @@ test("never emits more than four breakpoints across replay shapes", () => {
                     canonical,
                     shape,
                   );
+
+                  const prefixed = rewritePayload(
+                    {
+                      tools: [
+                        { name: "mcp__pi__read", input_schema: { type: "object" }, ...(toolMarker ? { cache_control: marker } : {}) },
+                      ],
+                      system,
+                      messages: structuredClone(wire),
+                    },
+                    framesFor(canonical),
+                    withInitial ? [{ role: "system", content: [{ ...text("environment"), cache_control: marker }] }] : undefined,
+                    injections,
+                    true,
+                  );
+                  assert.ok(count(prefixed) <= 4, `${shape} prefix: found ${count(prefixed)} cache_control markers`);
+                  const question = prefixed.messages.findLastIndex((message) => message.role === "user");
+                  assert.equal(count((prefixed.messages[question]!.content as Block[]).at(-1)), 0, shape);
+                  assert.equal(count(prefixed.messages.slice(question + 1)), 0, shape);
+                  if (userCount > 1) {
+                    assert.deepEqual((prefixed.messages[question - 1]!.content as Block[]).at(-1)?.cache_control, marker, shape);
+                  }
                   checked += 1;
                 }
               }
