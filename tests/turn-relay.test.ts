@@ -235,3 +235,61 @@ test("passes a generous autoSelectFamilyAttemptTimeout on upstream requests", as
     await new Promise<void>((resolve) => upstream.close(() => resolve()));
   }
 });
+
+test("serves Pi's tool inventory as an inert MCP server beside the Messages route", async () => {
+  const relay = new TurnRelay("http://127.0.0.1:9", 5_000);
+  relay.toolInventory = [{ name: "echo", description: "Echo a value", inputSchema: { type: "object", properties: {} } }];
+  const rpc = async (url: string, message: Record<string, unknown>, headers: Record<string, string> = {}) =>
+    fetch(url, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(message) });
+
+  try {
+    await relay.start();
+    const url = relay.mcpUrl;
+
+    const initialize = await rpc(url, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1" } },
+    });
+    assert.equal(initialize.status, 200);
+    const initialized = (await initialize.json()) as { id: number; result: Record<string, unknown> };
+    assert.equal(initialized.id, 1);
+    assert.equal(initialized.result.protocolVersion, "2025-11-25");
+    assert.deepEqual(initialized.result.capabilities, { tools: {} });
+
+    const notification = await rpc(url, { jsonrpc: "2.0", method: "notifications/initialized" });
+    assert.equal(notification.status, 202);
+    assert.equal((await fetch(url)).status, 405);
+
+    const list = (await (await rpc(url, { jsonrpc: "2.0", id: 2, method: "tools/list" })).json()) as {
+      result: { tools: unknown };
+    };
+    assert.deepEqual(list.result.tools, relay.toolInventory);
+
+    const call = (await (
+      await rpc(url, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "echo", arguments: {} } })
+    ).json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
+    assert.equal(call.result.isError, true);
+    assert.match(call.result.content[0]!.text, /only Pi executes tools/);
+
+    const unknown = (await (await rpc(url, { jsonrpc: "2.0", id: 4, method: "resources/list" })).json()) as {
+      error: { code: number };
+    };
+    assert.equal(unknown.error.code, -32601);
+
+    // The inventory is not reachable without the relay's secret path or from a browser origin.
+    const origin = new URL(url).origin;
+    assert.equal((await rpc(`${origin}/mcp`, { jsonrpc: "2.0", id: 5, method: "tools/list" })).status, 404);
+    assert.equal(
+      (await rpc(url, { jsonrpc: "2.0", id: 6, method: "tools/list" }, { origin: "https://example.com" })).status,
+      404,
+    );
+
+    // Inventory traffic is not a Messages turn.
+    assert.equal(relay.used, false);
+    assert.equal(relay.forwarded, false);
+  } finally {
+    await relay.close();
+  }
+});

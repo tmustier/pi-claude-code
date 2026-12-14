@@ -3,7 +3,6 @@ import { constants as fsConstants, existsSync } from "node:fs";
 import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { stripVTControlCharacters } from "node:util";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -306,8 +305,9 @@ const readyStatusCache = new Map<string, { command: string; expires: number }>()
 
 /**
  * Resolve a logged-in Claude Code executable. Successful checks are cached
- * briefly because a fresh worker is spawned after every tool call, and an
- * extra `claude auth status` process on each of those turns adds latency.
+ * briefly because a fresh worker is spawned for every branch, configuration
+ * change or expired worker, and an extra `claude auth status` process on each
+ * of those turns adds latency.
  */
 async function readyClaudeCommand(
   envInput: Record<string, string | undefined>,
@@ -1104,30 +1104,24 @@ class ClaudeProcess {
     const command = await readyClaudeCommand({ ...process.env, ...input.env }, input.signal);
 
     const root = await mkdtemp(join(tmpdir(), "pi-claude-code-"));
-    const toolsPath = join(root, "tools.json");
     const settingsPath = join(root, "settings.json");
     const systemPath = join(root, "system.md");
-    const inertMcpPath = fileURLToPath(new URL("./inert-mcp.mjs", import.meta.url));
     let child: ChildProcess | undefined;
     let relay: TurnRelay | undefined;
 
     try {
       await Promise.all([
-        writeFile(toolsPath, JSON.stringify(input.manifest), "utf8"),
         writeFile(settingsPath, JSON.stringify({ env: { CLAUDE_CODE_EXTRA_BODY: JSON.stringify(input.extraBody) } }), "utf8"),
         writeFile(systemPath, input.systemPrompt, "utf8"),
       ]);
 
       relay = new TurnRelay(input.upstreamUrl ?? "https://api.anthropic.com", plan.timeoutMs);
+      relay.toolInventory = input.manifest;
       const env = { ...plan.env, ANTHROPIC_BASE_URL: await relay.start() };
-      const mcp = {
-        mcpServers: {
-          // Standalone Pi is a Bun-compiled binary, so process.execPath is `pi`
-          // itself rather than a JS runtime. BUN_BE_BUN makes it run the script
-          // as Bun; Node ignores it.
-          pi: { command: process.execPath, args: [inertMcpPath, toolsPath], env: { BUN_BE_BUN: "1" } },
-        },
-      };
+      // The relay serves Pi's tool inventory over HTTP, so no MCP server
+      // process runs beside Claude Code. The manifest is part of the launch
+      // fingerprint, so a worker's inventory never changes.
+      const mcp = { mcpServers: { pi: { type: "http", url: relay.mcpUrl } } };
       const args = [
         "-p",
         "--model",
@@ -1224,25 +1218,22 @@ class ClaudeProcess {
     this.expiryTimer.unref?.();
   }
 
-  commit(input: RunClaudeInput, message: NativeMessage): boolean {
-    // Claude Code executes MCP calls internally before emitting its max-turns
-    // result. Our inert MCP response is therefore part of its hidden history,
-    // while Pi will append the real tool result. That state is not a faithful
-    // continuation and must be discarded; the next request replays from Pi.
-    if (message.content.some((block) => block.type === "tool_use")) {
-      this.tipHash = undefined;
-      return false;
-    }
+  commit(input: RunClaudeInput, message: NativeMessage): void {
+    // After a tool call Claude Code's hidden history holds its own denial as
+    // the tool result, not Pi's. That is still a valid continuation: the relay
+    // rebuilds every user message, tool results included, from Pi's frames
+    // before forwarding (`restoreCanonicalUserContent`), and fails the turn
+    // before anything is sent when the shapes no longer line up, which
+    // replays it on a fresh process.
     this.tipHash = frameHistoryHash([
       ...input.frames,
       { type: "assistant", message: { role: "assistant", content: message.content } },
     ]);
-    return true;
   }
 
-  /** True once the current turn streamed output or reached the upstream API. */
+  /** True once the current turn streamed output or sent its request to Anthropic. */
   get startedOutput(): boolean {
-    return this.delivered || this.relay.used;
+    return this.delivered || this.relay.forwarded;
   }
 
   async run(input: RunClaudeInput, continuation: boolean): Promise<RunClaudeOutput> {
@@ -1533,9 +1524,8 @@ export async function runClaudeRequest(input: RunClaudeInput): Promise<RunClaude
   const acquired = await acquireProcess(input, plan);
   try {
     const output = await acquired.worker.run(input, acquired.continuation);
-    const stable = acquired.worker.commit(input, output.message);
+    acquired.worker.commit(input, output.message);
     if (
-      stable &&
       acquired.retained &&
       acquired.sessionId &&
       processCache.get(acquired.sessionId) === acquired.worker
@@ -1551,7 +1541,9 @@ export async function runClaudeRequest(input: RunClaudeInput): Promise<RunClaude
   } catch (error) {
     await discardProcess(acquired);
     // A warm process can hold stale hidden state. If it failed before streaming
-    // or reaching the API, nothing was shown or charged, so replay once on a fresh process.
+    // or sending its request to Anthropic (including a relay rewrite that no
+    // longer lines up with Pi's history), nothing was shown or charged, so
+    // replay once on a fresh process.
     if (acquired.continuation && !acquired.worker.startedOutput && !input.signal?.aborted) {
       return runClaudeRequest(input);
     }

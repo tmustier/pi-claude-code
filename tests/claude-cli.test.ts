@@ -1015,9 +1015,9 @@ for await (const line of input) {
     assert.equal(cachedClaudeProcessCount(), 2);
     assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 4);
 
-    // A tool call makes Claude's hidden history diverge because its inert MCP
-    // server has already returned a denial. Never retain that process; replay
-    // the real Pi tool result in a fresh process on the next request.
+    // A tool call keeps the warm process: Claude Code's hidden history holds
+    // its own denial, but the relay sends Pi's real tool result upstream, so
+    // the next request only writes the new tool-result frame.
     const toolCommon = {
       ...common,
       manifest: [
@@ -1043,7 +1043,7 @@ for await (const line of input) {
       frames: [{ type: "user", message: { role: "user", content: [{ type: "text", text: "call-tool" }] } }],
     });
     assert.equal(toolCall.message.stop_reason, "tool_use");
-    assert.equal(cachedClaudeProcessCount(), 1);
+    assert.equal(cachedClaudeProcessCount(), 2);
     const afterTool = await runClaudeRequest({
       ...toolCommon,
       sessionId: "tool-session",
@@ -1063,8 +1063,8 @@ for await (const line of input) {
         },
       ],
     });
-    assert.equal(afterTool.message.id, "m_fake");
-    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 6);
+    assert.equal(afterTool.message.id, "m_fake_2");
+    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 5);
     assert.equal(explicitEnv.ANTHROPIC_API_KEY === "pi-test-explicit-dummy", true);
     assert.equal(common.env.ANTHROPIC_API_KEY === "pi-test-explicit-dummy", true);
     assert.equal(process.env.ANTHROPIC_API_KEY === "pi-test-dummy", true);
@@ -1084,13 +1084,13 @@ for await (const line of input) {
     };
     const foreign = await warmTurns("foreign-session", { STALE_RESULT: "foreign" });
     assert.equal(foreign.message.id, "m_fake_2");
-    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 7);
+    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 6);
 
     // A stray result without a uuid fails the warm turn before any output, so
     // it is replayed once on a fresh process.
     const bare = await warmTurns("bare-session", { STALE_RESULT: "bare" });
     assert.equal(bare.message.id, "m_fake");
-    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 9);
+    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 8);
 
     // A native error assistant reports its text, not an incomplete response.
     await assert.rejects(
@@ -1235,4 +1235,167 @@ test("reports upstream 5xx as retryable and keeps 4xx non-retryable", async () =
   });
   assert.match(invalid.message, /Incomplete Claude Code upstream response \(status 400.*upstream said: bad request/);
   assert.equal(invalid.retryable, false);
+});
+
+/**
+ * A fake Claude Code that behaves like the real one around tools: it lists
+ * tools from the configured HTTP MCP server, keeps its own hidden history,
+ * records its in-process denial as each tool result, and sends that history
+ * through the relay on every query.
+ */
+const HIDDEN_HISTORY_CLAUDE = `#!/usr/bin/env node
+import readline from "node:readline";
+import {appendFileSync} from "node:fs";
+if (process.argv.includes("auth") && process.argv.includes("status")) {
+  console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "max"}));
+  process.exit(0);
+}
+appendFileSync(process.env.PROCESS_LOG, \`\${process.pid}\\n\`);
+const config = JSON.parse(process.argv[process.argv.indexOf("--mcp-config") + 1]);
+const server = config.mcpServers.pi;
+if (server.type !== "http" || server.command) throw new Error("expected an HTTP MCP server");
+const rpc = async (body) => (await fetch(server.url, {method: "POST", headers: {"content-type": "application/json"}, body: JSON.stringify(body)})).json();
+await rpc({jsonrpc: "2.0", id: 0, method: "initialize", params: {protocolVersion: "2025-11-25", capabilities: {}, clientInfo: {name: "fake", version: "1"}}});
+const tools = (await rpc({jsonrpc: "2.0", id: 1, method: "tools/list"})).result.tools.map((tool) => "mcp__pi__" + tool.name);
+appendFileSync(process.env.PROCESS_LOG.replace(/\\.log$/, ".tools"), tools.join(",") + "\\n");
+const history = [];
+let turns = 0;
+const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
+for await (const line of input) {
+  const frame = JSON.parse(line);
+  if (frame.type !== "user" && frame.type !== "assistant") continue;
+  let content = frame.message.content;
+  // Simulate hidden history that no longer lines up with Pi's: an extra user message.
+  if (process.env.EXTRA_USER_MESSAGE && turns > 0) history.push({role: "user", content: [{type: "text", text: "stray"}]}, {role: "assistant", content: [{type: "text", text: "stray"}]});
+  const previous = history.at(-1);
+  if (frame.type === "user" && previous?.role === "user") {
+    // Like Claude Code: a frame after its own denial joins that user message,
+    // and results for tool calls it already answered are dropped.
+    const answered = new Set(previous.content.filter((block) => block.type === "tool_result").map((block) => block.tool_use_id));
+    previous.content.push(...content.filter((block) => block.type !== "tool_result" || !answered.has(block.tool_use_id)));
+  } else {
+    history.push({role: frame.message.role, content});
+  }
+  if (frame.shouldQuery === false || frame.type === "assistant") {
+    if (frame.type === "user") console.log(JSON.stringify({type: "result", num_turns: 0, user_message_uuids: [frame.uuid]}));
+    continue;
+  }
+  turns += 1;
+  const response = await fetch(\`\${process.env.ANTHROPIC_BASE_URL}/v1/messages\`, {method: "POST", body: JSON.stringify({messages: history})});
+  const sse = await response.text();
+  const events = sse.split("\\n\\n").filter((chunk) => chunk.startsWith("data:")).map((chunk) => JSON.parse(chunk.slice(5)));
+  const start = events.find((event) => event.type === "message_start");
+  const blocks = events.filter((event) => event.type === "content_block_start").map((event) => event.content_block);
+  const message = {...start.message, content: blocks, stop_reason: blocks.some((block) => block.type === "tool_use") ? "tool_use" : "end_turn"};
+  console.log(JSON.stringify({type: "assistant", message}));
+  history.push({role: "assistant", content: blocks});
+  const uses = blocks.filter((block) => block.type === "tool_use");
+  if (uses.length) {
+    // dontAsk mode denies the MCP call in-process; the denial becomes hidden history.
+    history.push({role: "user", content: uses.map((use) => ({type: "tool_result", tool_use_id: use.id, content: "Permission to use " + use.name + " has been denied", is_error: true}))});
+    console.log(JSON.stringify({type: "result", subtype: "error_max_turns", is_error: true, num_turns: 2, usage: start.message.usage, user_message_uuids: [frame.uuid]}));
+  } else {
+    console.log(JSON.stringify({type: "result", subtype: "success", is_error: false, num_turns: 1, usage: start.message.usage, user_message_uuids: [frame.uuid]}));
+  }
+}
+`;
+
+test("reuses one warm Claude process across tool calls and sends Pi's tool results upstream", async () => {
+  const upstreamBodies: Array<{ messages: WireMessage[] }> = [];
+  const upstream = http.createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    const parsed = JSON.parse(body) as { messages: WireMessage[] };
+    upstreamBodies.push(parsed);
+    const turn = parsed.messages.filter((message) => message.role === "assistant").length;
+    const usage = { input_tokens: 2, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+    const block =
+      turn < 2
+        ? { type: "tool_use", id: `tool_${turn}`, name: "mcp__pi__echo", input: {} }
+        : { type: "text", text: "done" };
+    const events = [
+      { type: "message_start", message: { id: `m_${turn}`, role: "assistant", content: [], usage } },
+      { type: "content_block_start", index: 0, content_block: block },
+      { type: "content_block_stop", index: 0 },
+      { type: "message_delta", delta: { stop_reason: turn < 2 ? "tool_use" : "end_turn" }, usage },
+      { type: "message_stop" },
+    ];
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.end(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""));
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const port = (upstream.address() as { port: number }).port;
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-claude-code-tools-")));
+  const executable = join(root, "fake-claude.mjs");
+  await writeFile(executable, HIDDEN_HISTORY_CLAUDE, "utf8");
+  await chmod(executable, 0o755);
+  const processLog = join(root, "processes.log");
+
+  const manifest = [{ name: "echo", description: "Echo", inputSchema: { type: "object", properties: {} } }];
+  const conversation = async (sessionId: string, env: Record<string, string> = {}) => {
+    const frames: NativeFrame[] = [userFrame("start")];
+    for (;;) {
+      const output = await runClaudeRequest({
+        model: "sonnet",
+        cwd: root,
+        frames: structuredClone(frames),
+        systemPrompt: "system",
+        manifest,
+        extraBody: { tools: [] },
+        env: { PI_CLAUDE_CODE_COMMAND: executable, PROCESS_LOG: processLog, ...env },
+        upstreamUrl: `http://127.0.0.1:${port}`,
+        timeoutMs: 5_000,
+        sessionId,
+      });
+      const uses = output.message.content.filter((block) => block.type === "tool_use");
+      if (!uses.length) return output;
+      for (const frame of frames) if (frame.type === "user") frame.shouldQuery = false;
+      frames.push({ type: "assistant", message: { role: "assistant", content: output.message.content } });
+      frames.push({
+        type: "user",
+        message: {
+          role: "user",
+          content: uses.map((use) => ({ type: "tool_result", tool_use_id: use.id, content: `pi result ${use.id}` })),
+        },
+      });
+    }
+  };
+  const processes = async () => (await readFile(processLog, "utf8")).trim().split("\n").length;
+
+  try {
+    const final = await conversation("tool-loop");
+    assert.equal((final.message.content[0] as { text: string }).text, "done");
+    // Three requests, two of them after a tool call, all on one Claude Code process.
+    assert.equal(upstreamBodies.length, 3);
+    assert.equal(await processes(), 1);
+    assert.equal(cachedClaudeProcessCount(), 1);
+    // The process listed Pi's tools from the relay's MCP endpoint.
+    assert.equal((await readFile(join(root, "processes.tools"), "utf8")).trim(), "mcp__pi__echo");
+    // Upstream saw Pi's real tool results, never Claude Code's hidden denials.
+    const toolResults = upstreamBodies[2]!.messages.flatMap((message) =>
+      Array.isArray(message.content) ? (message.content as Block[]).filter((block) => block.type === "tool_result") : [],
+    );
+    assert.deepEqual(
+      toolResults.map((block) => block.content),
+      ["pi result tool_0", "pi result tool_1"],
+    );
+    assert.doesNotMatch(JSON.stringify(upstreamBodies), /has been denied/);
+
+    // When the warm process's history no longer lines up with Pi's, the relay
+    // refuses the rewrite before forwarding and the turn replays on a fresh process.
+    await closeClaudeProcesses();
+    upstreamBodies.length = 0;
+    const before = await processes();
+    const replayed = await conversation("diverged", { EXTRA_USER_MESSAGE: "1" });
+    assert.equal((replayed.message.content[0] as { text: string }).text, "done");
+    assert.equal(upstreamBodies.length, 3);
+    assert.doesNotMatch(JSON.stringify(upstreamBodies), /stray/);
+    // One process for the first request, then a fresh replay after each refused warm continuation.
+    assert.equal((await processes()) - before, 3);
+  } finally {
+    await closeClaudeProcesses();
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
+  }
 });
