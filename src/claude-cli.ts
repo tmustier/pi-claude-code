@@ -65,6 +65,7 @@ export interface RunClaudeInput {
   /** Beta features appended to Claude Code's own request header by the turn relay. */
   betas?: string[];
   onEvent?: (event: AnthropicStreamEvent) => void;
+  disablePromptCaching?: boolean;
   /** Pi session whose linear continuation may reuse a warm Claude process. */
   sessionId?: string;
 }
@@ -925,8 +926,10 @@ export function rewriteInitialRequest(
   frames: NativeFrame[],
   initialSystemMessages: unknown[] | undefined,
   nativeSystemInjections?: NativeSystemInjection[],
+  disablePromptCaching?: boolean,
 ): Buffer {
   const payload = JSON.parse(body.toString("utf8")) as {
+    cache_control?: unknown;
     messages?: NativeRequestMessage[];
     system?: unknown;
     tools?: unknown;
@@ -962,8 +965,19 @@ export function rewriteInitialRequest(
     payload.messages = messages;
     normalizeLeadingSystemCache(payload.system);
   }
-  if (initialSystemMessages?.length || nativeSystemInjections) setReplayCacheBreakpoints(messages!);
-  capCacheBreakpoints(payload);
+  if (disablePromptCaching) {
+    // Claude Code adds breakpoints even on fresh processes. Only strip API fields,
+    // not keys named cache_control in tool arguments or schemas.
+    delete payload.cache_control;
+    for (const blocks of [payload.system, payload.tools, ...messages!.map((message) => message.content)]) {
+      if (Array.isArray(blocks)) {
+        for (const block of blocks) if (isBlock(block)) delete block.cache_control;
+      }
+    }
+  } else {
+    if (initialSystemMessages?.length || nativeSystemInjections) setReplayCacheBreakpoints(messages!);
+    capCacheBreakpoints(payload);
+  }
 
   return Buffer.from(JSON.stringify(payload));
 }
@@ -1205,7 +1219,9 @@ class ClaudeProcess {
     };
     this.relay.beginTurn(
       deliver,
-      (body) => rewriteInitialRequest(body, input.frames, input.initialSystemMessages, input.nativeSystemInjections),
+      (body) => rewriteInitialRequest(
+        body, input.frames, input.initialSystemMessages, input.nativeSystemInjections, input.disablePromptCaching,
+      ),
       input.betas,
     );
 

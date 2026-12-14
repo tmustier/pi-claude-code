@@ -59,6 +59,31 @@ const count = (value: unknown): number =>
         )
       : 0;
 
+test("uncached turns remove Claude Code and replay breakpoints without changing tool schemas", () => {
+  const marker = { type: "ephemeral", ttl: "1h" };
+  const marked = { ...text("prompt"), cache_control: marker };
+  const schema = { type: "object", properties: { cache_control: { type: "string" } } };
+  const messages = [{ role: "user", content: [marked] }, { role: "assistant", content: [text("ok")] }, { role: "user", content: [marked] }];
+  const body = Buffer.from(JSON.stringify({
+    cache_control: marker,
+    system: [marked],
+    tools: [{ name: "read", input_schema: schema, cache_control: marker }],
+    messages,
+  }));
+  const initial = [{ role: "system", content: [{ ...text("context"), cache_control: marker }] }];
+  const result = rewriteInitialRequest(body, framesFor(messages), initial, undefined, true);
+  assert.deepEqual(JSON.parse(result.toString()), {
+    system: [text("prompt")],
+    tools: [{ name: "read", input_schema: schema }],
+    messages: [
+      { role: "user", content: [text("prompt")] },
+      { role: "system", content: [text("context")] },
+      { role: "assistant", content: [text("ok")] },
+      { role: "user", content: [text("prompt")] },
+    ],
+  });
+});
+
 test("stabilizes Claude Code's native replay reminders and cache breakpoint", () => {
   const initialSystemMessages = [
     {
