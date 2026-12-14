@@ -1021,8 +1021,9 @@ export function rewriteInitialRequest(
   return Buffer.from(JSON.stringify(payload));
 }
 
-const CLAUDE_PROCESS_MAX_AGE_MS = 5 * 60 * 1_000;
-const MAX_CACHED_CLAUDE_PROCESSES = 2;
+// A warm process closes after this long unused, to give back its 250-330 MB.
+// agent-default (not a user rule): 2026-12-14
+const CLAUDE_PROCESS_IDLE_MS = 5 * 60 * 1_000;
 
 interface ClaudeLaunchPlan {
   env: Record<string, string>;
@@ -1076,8 +1077,7 @@ function launchPlan(input: RunClaudeInput): ClaudeLaunchPlan {
 
 class ClaudeProcess {
   busy = false;
-  readonly createdAt = Date.now();
-  lastUsed = this.createdAt;
+  lastUsed = Date.now();
 
   private tipHash?: string;
   private expiryTimer?: NodeJS.Timeout;
@@ -1196,7 +1196,7 @@ class ClaudeProcess {
   }
 
   isExpired(now = Date.now()): boolean {
-    return now - this.createdAt >= CLAUDE_PROCESS_MAX_AGE_MS;
+    return now - this.lastUsed >= CLAUDE_PROCESS_IDLE_MS;
   }
 
   canContinue(input: RunClaudeInput): boolean {
@@ -1209,12 +1209,11 @@ class ClaudeProcess {
     this.expiryTimer = undefined;
   }
 
-  /** Mark the worker idle and schedule its close for the end of its lifetime. */
+  /** Mark the worker idle and schedule its close once it has gone unused for the idle time. */
   armExpiryTimer(expire: () => void): void {
     this.clearExpiryTimer();
     this.lastUsed = Date.now();
-    const remainingLifetime = CLAUDE_PROCESS_MAX_AGE_MS - (this.lastUsed - this.createdAt);
-    this.expiryTimer = setTimeout(expire, Math.max(0, remainingLifetime));
+    this.expiryTimer = setTimeout(expire, CLAUDE_PROCESS_IDLE_MS);
     this.expiryTimer.unref?.();
   }
 
@@ -1455,7 +1454,10 @@ async function discardProcess(acquired: AcquiredProcess): Promise<void> {
 
 async function acquireProcess(input: RunClaudeInput, plan: ClaudeLaunchPlan): Promise<AcquiredProcess> {
   return withManagerLock(async () => {
-    const sessionId = input.sessionId;
+    // A side request (cacheReadPrefix) asks a one-off question about the
+    // conversation; it must neither continue nor replace the conversation's
+    // warm process, so it runs on a one-shot process.
+    const sessionId = input.cacheReadPrefix ? undefined : input.sessionId;
     const cached = sessionId ? processCache.get(sessionId) : undefined;
     if (cached && !cached.busy) {
       cached.clearExpiryTimer();
@@ -1474,21 +1476,10 @@ async function acquireProcess(input: RunClaudeInput, plan: ClaudeLaunchPlan): Pr
 
     // A concurrent request must not mutate the cached conversation. It gets a
     // one-shot process, as does a request without Pi's stable session ID.
-    const retain = !!sessionId && !cached?.busy;
-    if (retain) {
-      while (processCache.size >= MAX_CACHED_CLAUDE_PROCESSES) {
-        const victim = [...processCache.entries()]
-          .filter(([, worker]) => !worker.busy)
-          .sort((left, right) => left[1].lastUsed - right[1].lastUsed)[0];
-        if (!victim) break;
-        processCache.delete(victim[0]);
-        await victim[1].close();
-      }
-    }
-
+    // One warm process per conversation; idle ones close after CLAUDE_PROCESS_IDLE_MS.
+    const retained = !!sessionId && !cached?.busy;
     const worker = await ClaudeProcess.create(input, plan);
     worker.busy = true;
-    const retained = retain && processCache.size < MAX_CACHED_CLAUDE_PROCESSES;
     if (retained) processCache.set(sessionId!, worker);
     return { worker, retained, continuation: false, sessionId };
   });

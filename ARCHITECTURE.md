@@ -68,8 +68,9 @@ Linear conversations may reuse a warm Claude Code process. Only exact linear
 continuations reuse one: the new request must be the last one plus its reply
 and one new user or tool-result message. Branches, edits, configuration
 changes, and errors fall back to a fresh process, which replays Pi's full
-conversation. At most two processes are retained, and no process is retained
-for more than five minutes.
+conversation. Each conversation keeps at most one warm process, which closes
+after five minutes unused. Side requests (`cacheReadPrefix`) run on a one-shot
+process and leave the conversation's warm process alone.
 
 Tool calls continue on the warm process too. After a tool call, Claude Code's
 own history holds its denial of the inert MCP call as the tool result, and the

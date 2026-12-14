@@ -1003,8 +1003,8 @@ for await (const line of input) {
     assert.equal(branched.message.id, "m_fake");
     assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 2);
 
-    // Retained workers are deliberately bounded. Creating two more sessions
-    // evicts the least-recently-used idle worker and leaves only two alive.
+    // Each conversation keeps its own warm process: a third conversation does
+    // not push out the others.
     for (const sessionId of ["second-session", "third-session"]) {
       await runClaudeRequest({
         ...common,
@@ -1012,8 +1012,19 @@ for await (const line of input) {
         frames: [{ type: "user", message: { role: "user", content: [{ type: "text", text: sessionId }] } }],
       });
     }
-    assert.equal(cachedClaudeProcessCount(), 2);
+    assert.equal(cachedClaudeProcessCount(), 3);
     assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 4);
+
+    // A side request about a conversation runs on a one-shot process and
+    // leaves the conversation's warm process in place.
+    await runClaudeRequest({
+      ...common,
+      sessionId: "second-session",
+      cacheReadPrefix: true,
+      frames: [{ type: "user", message: { role: "user", content: [{ type: "text", text: "side question" }] } }],
+    });
+    assert.equal(cachedClaudeProcessCount(), 3);
+    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 5);
 
     // A tool call keeps the warm process: Claude Code's hidden history holds
     // its own denial, but the relay sends Pi's real tool result upstream, so
@@ -1043,7 +1054,7 @@ for await (const line of input) {
       frames: [{ type: "user", message: { role: "user", content: [{ type: "text", text: "call-tool" }] } }],
     });
     assert.equal(toolCall.message.stop_reason, "tool_use");
-    assert.equal(cachedClaudeProcessCount(), 2);
+    assert.equal(cachedClaudeProcessCount(), 4);
     const afterTool = await runClaudeRequest({
       ...toolCommon,
       sessionId: "tool-session",
@@ -1064,7 +1075,7 @@ for await (const line of input) {
       ],
     });
     assert.equal(afterTool.message.id, "m_fake_2");
-    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 5);
+    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 6);
     assert.equal(explicitEnv.ANTHROPIC_API_KEY === "pi-test-explicit-dummy", true);
     assert.equal(common.env.ANTHROPIC_API_KEY === "pi-test-explicit-dummy", true);
     assert.equal(process.env.ANTHROPIC_API_KEY === "pi-test-dummy", true);
@@ -1084,13 +1095,13 @@ for await (const line of input) {
     };
     const foreign = await warmTurns("foreign-session", { STALE_RESULT: "foreign" });
     assert.equal(foreign.message.id, "m_fake_2");
-    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 6);
+    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 7);
 
     // A stray result without a uuid fails the warm turn before any output, so
     // it is replayed once on a fresh process.
     const bare = await warmTurns("bare-session", { STALE_RESULT: "bare" });
     assert.equal(bare.message.id, "m_fake");
-    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 8);
+    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 9);
 
     // A native error assistant reports its text, not an incomplete response.
     await assert.rejects(
@@ -1380,6 +1391,44 @@ test("reuses one warm Claude process across tool calls and sends Pi's tool resul
       ["pi result tool_0", "pi result tool_1"],
     );
     assert.doesNotMatch(JSON.stringify(upstreamBodies), /has been denied/);
+
+    // The warm process closes after five idle minutes, not five minutes after
+    // it started: a conversation that keeps going for longer, with short gaps,
+    // stays on one process.
+    await closeClaudeProcesses();
+    const realNow = Date.now;
+    let clock = realNow();
+    Date.now = () => clock;
+    try {
+      const startedWith = await processes();
+      const frames: NativeFrame[] = [userFrame("start")];
+      for (let turn = 0; turn < 3; turn++) {
+        const output = await runClaudeRequest({
+          model: "sonnet",
+          cwd: root,
+          frames: structuredClone(frames),
+          systemPrompt: "system",
+          manifest,
+          extraBody: { tools: [] },
+          env: { PI_CLAUDE_CODE_COMMAND: executable, PROCESS_LOG: processLog },
+          upstreamUrl: `http://127.0.0.1:${port}`,
+          timeoutMs: 5_000,
+          sessionId: "long-running",
+        });
+        const uses = output.message.content.filter((block) => block.type === "tool_use");
+        if (!uses.length) break;
+        for (const frame of frames) if (frame.type === "user") frame.shouldQuery = false;
+        frames.push({ type: "assistant", message: { role: "assistant", content: output.message.content } });
+        frames.push({
+          type: "user",
+          message: { role: "user", content: uses.map((use) => ({ type: "tool_result", tool_use_id: use.id, content: "ok" })) },
+        });
+        clock += 3 * 60 * 1_000; // 3 minutes between requests: 6 minutes in all
+      }
+      assert.equal((await processes()) - startedWith, 1);
+    } finally {
+      Date.now = realNow;
+    }
 
     // When the warm process's history no longer lines up with Pi's, the relay
     // refuses the rewrite before forwarding and the turn replays on a fresh process.
