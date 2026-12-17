@@ -12,8 +12,10 @@ responses back into Pi's message format.
 
 Pi remains responsible for conversation history, approvals, compaction, and tool
 execution. The extension exposes Pi's tools to Claude Code through an inert MCP
-inventory. Claude can request a tool, but Claude Code cannot execute it; the
-request is returned to Pi instead.
+inventory, served over HTTP by the worker's turn relay (below) rather than by a
+separate MCP server process. Claude can request a tool, but Claude Code cannot
+execute it: in `dontAsk` permission mode it denies the call itself, and the
+relay's MCP endpoint would also refuse it. The request is returned to Pi instead.
 
 ## Authentication
 
@@ -63,10 +65,22 @@ to the assistant message as a `claude-code.rate-limit` diagnostic.
 ## Process reuse
 
 Linear conversations may reuse a warm Claude Code process. Only exact linear
-continuations reuse one. Branches, edits, configuration changes, errors, and
-tool-use boundaries fall back to a fresh process, which replays Pi's full
-conversation. At most two processes are retained, and no process is retained
-for more than five minutes.
+continuations reuse one: the new request must be the last one plus its reply
+and one new user or tool-result message. Branches, edits, configuration
+changes, and errors fall back to a fresh process, which replays Pi's full
+conversation. Each conversation keeps at most one warm process, which closes
+after five minutes unused. Side requests (`cacheReadPrefix`) run on a one-shot
+process and leave the conversation's warm process alone.
+
+Tool calls continue on the warm process too. After a tool call, Claude Code's
+own history holds its denial of the inert MCP call as the tool result, and the
+next frame adds Pi's real result. That hidden history never reaches Anthropic:
+the relay rebuilds every user message, tool results included, from Pi's
+history before forwarding (see below). If the warm process's request no longer
+lines up with Pi's history, the relay fails the turn before anything is sent,
+and the turn is replayed once on a fresh process. Verified with Claude Code
+2.1.336: the request a warm process sends after tool calls is identical to the
+one a fresh replay sends.
 
 ## Local turn relay
 

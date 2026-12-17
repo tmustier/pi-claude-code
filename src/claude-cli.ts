@@ -3,7 +3,6 @@ import { constants as fsConstants, existsSync } from "node:fs";
 import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { stripVTControlCharacters } from "node:util";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -65,6 +64,9 @@ export interface RunClaudeInput {
   /** Beta features appended to Claude Code's own request header by the turn relay. */
   betas?: string[];
   onEvent?: (event: AnthropicStreamEvent) => void;
+  disablePromptCaching?: boolean;
+  /** Put the last breakpoint before the final user block, so a side question reads the parent's cache without writing itself. */
+  cacheReadPrefix?: boolean;
   /** Pi session whose linear continuation may reuse a warm Claude process. */
   sessionId?: string;
 }
@@ -303,8 +305,9 @@ const readyStatusCache = new Map<string, { command: string; expires: number }>()
 
 /**
  * Resolve a logged-in Claude Code executable. Successful checks are cached
- * briefly because a fresh worker is spawned after every tool call, and an
- * extra `claude auth status` process on each of those turns adds latency.
+ * briefly because a fresh worker is spawned for every branch, configuration
+ * change or expired worker, and an extra `claude auth status` process on each
+ * of those turns adds latency.
  */
 async function readyClaudeCommand(
   envInput: Record<string, string | undefined>,
@@ -755,6 +758,34 @@ function setReplayCacheBreakpoints(messages: NativeRequestMessage[]): void {
   if (final) setCacheBreakpoint(final);
 }
 
+/** Anthropic rejects cache_control on thinking blocks. */
+const UNMARKABLE_BLOCK_TYPES = new Set(["thinking", "redacted_thinking"]);
+
+/**
+ * Move the final breakpoint off a side request's own question (the last block
+ * of the last user message) onto the block before it, which ends the prefix
+ * the parent conversation already cached.
+ */
+function setPrefixCacheBreakpoint(messages: NativeRequestMessage[]): number | undefined {
+  const questionMessage = messages.findLastIndex((message) => message.role === "user");
+  if (questionMessage < 0) return undefined;
+  for (const message of messages.slice(questionMessage + 1)) message.content = withoutCacheControl(message.content);
+  const question = messages[questionMessage]!.content as unknown[];
+  delete (question.at(-1) as ContentBlock).cache_control;
+
+  for (let index = questionMessage; index >= 0; index--) {
+    const content = messages[index]!.content;
+    if (!Array.isArray(content)) continue;
+    const blocks = index === questionMessage ? content.slice(0, -1) : content;
+    const prefixEnd = blocks.findLast((block) => isBlock(block) && !UNMARKABLE_BLOCK_TYPES.has(String(block.type)));
+    if (isBlock(prefixEnd)) {
+      prefixEnd.cache_control = { type: "ephemeral", ttl: "1h" };
+      return index;
+    }
+  }
+  return undefined;
+}
+
 const MAX_CACHE_BREAKPOINTS = 4;
 
 function countCacheControl(value: unknown): number {
@@ -771,10 +802,13 @@ function countCacheControl(value: unknown): number {
  * dropped marker only costs cache reuse. Drop message markers oldest first,
  * keeping the final message's.
  */
-function capCacheBreakpoints(payload: { tools?: unknown; system?: unknown; messages?: NativeRequestMessage[] }): void {
+function capCacheBreakpoints(
+  payload: { tools?: unknown; system?: unknown; messages?: NativeRequestMessage[] },
+  keepFrom = (payload.messages?.length ?? 0) - 1,
+): void {
   const messages = payload.messages ?? [];
   let total = countCacheControl([payload.tools, payload.system, messages]);
-  for (let index = 0; index < messages.length - 1 && total > MAX_CACHE_BREAKPOINTS; index++) {
+  for (let index = 0; index < keepFrom && total > MAX_CACHE_BREAKPOINTS; index++) {
     const markers = countCacheControl(messages[index]);
     if (!markers) continue;
     messages[index] = withoutCacheControl(messages[index]) as NativeRequestMessage;
@@ -925,8 +959,11 @@ export function rewriteInitialRequest(
   frames: NativeFrame[],
   initialSystemMessages: unknown[] | undefined,
   nativeSystemInjections?: NativeSystemInjection[],
+  disablePromptCaching?: boolean,
+  cacheReadPrefix?: boolean,
 ): Buffer {
   const payload = JSON.parse(body.toString("utf8")) as {
+    cache_control?: unknown;
     messages?: NativeRequestMessage[];
     system?: unknown;
     tools?: unknown;
@@ -962,14 +999,31 @@ export function rewriteInitialRequest(
     payload.messages = messages;
     normalizeLeadingSystemCache(payload.system);
   }
-  if (initialSystemMessages?.length || nativeSystemInjections) setReplayCacheBreakpoints(messages!);
-  capCacheBreakpoints(payload);
+  if (disablePromptCaching) {
+    // Claude Code adds breakpoints even on fresh processes. Only strip API fields,
+    // not keys named cache_control in tool arguments or schemas.
+    delete payload.cache_control;
+    for (const blocks of [payload.system, payload.tools, ...messages!.map((message) => message.content)]) {
+      if (Array.isArray(blocks)) {
+        for (const block of blocks) if (isBlock(block)) delete block.cache_control;
+      }
+    }
+  } else {
+    if (initialSystemMessages?.length || nativeSystemInjections) setReplayCacheBreakpoints(messages!);
+    if (cacheReadPrefix) {
+      // Keep the prefix marker, which may sit in a message before the question.
+      capCacheBreakpoints(payload, setPrefixCacheBreakpoint(messages!) ?? messages!.length - 1);
+    } else {
+      capCacheBreakpoints(payload);
+    }
+  }
 
   return Buffer.from(JSON.stringify(payload));
 }
 
-const CLAUDE_PROCESS_MAX_AGE_MS = 5 * 60 * 1_000;
-const MAX_CACHED_CLAUDE_PROCESSES = 2;
+// A warm process closes after this long unused, to give back its 250-330 MB.
+// agent-default (not a user rule): 2026-12-14
+const CLAUDE_PROCESS_IDLE_MS = 5 * 60 * 1_000;
 
 interface ClaudeLaunchPlan {
   env: Record<string, string>;
@@ -1023,8 +1077,7 @@ function launchPlan(input: RunClaudeInput): ClaudeLaunchPlan {
 
 class ClaudeProcess {
   busy = false;
-  readonly createdAt = Date.now();
-  lastUsed = this.createdAt;
+  lastUsed = Date.now();
 
   private tipHash?: string;
   private expiryTimer?: NodeJS.Timeout;
@@ -1051,30 +1104,24 @@ class ClaudeProcess {
     const command = await readyClaudeCommand({ ...process.env, ...input.env }, input.signal);
 
     const root = await mkdtemp(join(tmpdir(), "pi-claude-code-"));
-    const toolsPath = join(root, "tools.json");
     const settingsPath = join(root, "settings.json");
     const systemPath = join(root, "system.md");
-    const inertMcpPath = fileURLToPath(new URL("./inert-mcp.mjs", import.meta.url));
     let child: ChildProcess | undefined;
     let relay: TurnRelay | undefined;
 
     try {
       await Promise.all([
-        writeFile(toolsPath, JSON.stringify(input.manifest), "utf8"),
         writeFile(settingsPath, JSON.stringify({ env: { CLAUDE_CODE_EXTRA_BODY: JSON.stringify(input.extraBody) } }), "utf8"),
         writeFile(systemPath, input.systemPrompt, "utf8"),
       ]);
 
       relay = new TurnRelay(input.upstreamUrl ?? "https://api.anthropic.com", plan.timeoutMs);
+      relay.toolInventory = input.manifest;
       const env = { ...plan.env, ANTHROPIC_BASE_URL: await relay.start() };
-      const mcp = {
-        mcpServers: {
-          // Standalone Pi is a Bun-compiled binary, so process.execPath is `pi`
-          // itself rather than a JS runtime. BUN_BE_BUN makes it run the script
-          // as Bun; Node ignores it.
-          pi: { command: process.execPath, args: [inertMcpPath, toolsPath], env: { BUN_BE_BUN: "1" } },
-        },
-      };
+      // The relay serves Pi's tool inventory over HTTP, so no MCP server
+      // process runs beside Claude Code. The manifest is part of the launch
+      // fingerprint, so a worker's inventory never changes.
+      const mcp = { mcpServers: { pi: { type: "http", url: relay.mcpUrl } } };
       const args = [
         "-p",
         "--model",
@@ -1149,7 +1196,7 @@ class ClaudeProcess {
   }
 
   isExpired(now = Date.now()): boolean {
-    return now - this.createdAt >= CLAUDE_PROCESS_MAX_AGE_MS;
+    return now - this.lastUsed >= CLAUDE_PROCESS_IDLE_MS;
   }
 
   canContinue(input: RunClaudeInput): boolean {
@@ -1162,34 +1209,30 @@ class ClaudeProcess {
     this.expiryTimer = undefined;
   }
 
-  /** Mark the worker idle and schedule its close for the end of its lifetime. */
+  /** Mark the worker idle and schedule its close once it has gone unused for the idle time. */
   armExpiryTimer(expire: () => void): void {
     this.clearExpiryTimer();
     this.lastUsed = Date.now();
-    const remainingLifetime = CLAUDE_PROCESS_MAX_AGE_MS - (this.lastUsed - this.createdAt);
-    this.expiryTimer = setTimeout(expire, Math.max(0, remainingLifetime));
+    this.expiryTimer = setTimeout(expire, CLAUDE_PROCESS_IDLE_MS);
     this.expiryTimer.unref?.();
   }
 
-  commit(input: RunClaudeInput, message: NativeMessage): boolean {
-    // Claude Code executes MCP calls internally before emitting its max-turns
-    // result. Our inert MCP response is therefore part of its hidden history,
-    // while Pi will append the real tool result. That state is not a faithful
-    // continuation and must be discarded; the next request replays from Pi.
-    if (message.content.some((block) => block.type === "tool_use")) {
-      this.tipHash = undefined;
-      return false;
-    }
+  commit(input: RunClaudeInput, message: NativeMessage): void {
+    // After a tool call Claude Code's hidden history holds its own denial as
+    // the tool result, not Pi's. That is still a valid continuation: the relay
+    // rebuilds every user message, tool results included, from Pi's frames
+    // before forwarding (`restoreCanonicalUserContent`), and fails the turn
+    // before anything is sent when the shapes no longer line up, which
+    // replays it on a fresh process.
     this.tipHash = frameHistoryHash([
       ...input.frames,
       { type: "assistant", message: { role: "assistant", content: message.content } },
     ]);
-    return true;
   }
 
-  /** True once the current turn streamed output or reached the upstream API. */
+  /** True once the current turn streamed output or sent its request to Anthropic. */
   get startedOutput(): boolean {
-    return this.delivered || this.relay.used;
+    return this.delivered || this.relay.forwarded;
   }
 
   async run(input: RunClaudeInput, continuation: boolean): Promise<RunClaudeOutput> {
@@ -1205,7 +1248,14 @@ class ClaudeProcess {
     };
     this.relay.beginTurn(
       deliver,
-      (body) => rewriteInitialRequest(body, input.frames, input.initialSystemMessages, input.nativeSystemInjections),
+      (body) => rewriteInitialRequest(
+        body,
+        input.frames,
+        input.initialSystemMessages,
+        input.nativeSystemInjections,
+        input.disablePromptCaching,
+        input.cacheReadPrefix,
+      ),
       input.betas,
     );
 
@@ -1404,7 +1454,10 @@ async function discardProcess(acquired: AcquiredProcess): Promise<void> {
 
 async function acquireProcess(input: RunClaudeInput, plan: ClaudeLaunchPlan): Promise<AcquiredProcess> {
   return withManagerLock(async () => {
-    const sessionId = input.sessionId;
+    // A side request (cacheReadPrefix) asks a one-off question about the
+    // conversation; it must neither continue nor replace the conversation's
+    // warm process, so it runs on a one-shot process.
+    const sessionId = input.cacheReadPrefix ? undefined : input.sessionId;
     const cached = sessionId ? processCache.get(sessionId) : undefined;
     if (cached && !cached.busy) {
       cached.clearExpiryTimer();
@@ -1423,21 +1476,10 @@ async function acquireProcess(input: RunClaudeInput, plan: ClaudeLaunchPlan): Pr
 
     // A concurrent request must not mutate the cached conversation. It gets a
     // one-shot process, as does a request without Pi's stable session ID.
-    const retain = !!sessionId && !cached?.busy;
-    if (retain) {
-      while (processCache.size >= MAX_CACHED_CLAUDE_PROCESSES) {
-        const victim = [...processCache.entries()]
-          .filter(([, worker]) => !worker.busy)
-          .sort((left, right) => left[1].lastUsed - right[1].lastUsed)[0];
-        if (!victim) break;
-        processCache.delete(victim[0]);
-        await victim[1].close();
-      }
-    }
-
+    // One warm process per conversation; idle ones close after CLAUDE_PROCESS_IDLE_MS.
+    const retained = !!sessionId && !cached?.busy;
     const worker = await ClaudeProcess.create(input, plan);
     worker.busy = true;
-    const retained = retain && processCache.size < MAX_CACHED_CLAUDE_PROCESSES;
     if (retained) processCache.set(sessionId!, worker);
     return { worker, retained, continuation: false, sessionId };
   });
@@ -1473,9 +1515,8 @@ export async function runClaudeRequest(input: RunClaudeInput): Promise<RunClaude
   const acquired = await acquireProcess(input, plan);
   try {
     const output = await acquired.worker.run(input, acquired.continuation);
-    const stable = acquired.worker.commit(input, output.message);
+    acquired.worker.commit(input, output.message);
     if (
-      stable &&
       acquired.retained &&
       acquired.sessionId &&
       processCache.get(acquired.sessionId) === acquired.worker
@@ -1491,7 +1532,9 @@ export async function runClaudeRequest(input: RunClaudeInput): Promise<RunClaude
   } catch (error) {
     await discardProcess(acquired);
     // A warm process can hold stale hidden state. If it failed before streaming
-    // or reaching the API, nothing was shown or charged, so replay once on a fresh process.
+    // or sending its request to Anthropic (including a relay rewrite that no
+    // longer lines up with Pi's history), nothing was shown or charged, so
+    // replay once on a fresh process.
     if (acquired.continuation && !acquired.worker.startedOutput && !input.signal?.aborted) {
       return runClaudeRequest(input);
     }

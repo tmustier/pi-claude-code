@@ -3,6 +3,7 @@ import * as https from "node:https";
 import { randomBytes } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import type { AnthropicStreamEvent, NativeContentBlock, NativeMessage } from "./native-types.ts";
+import type { ToolManifestEntry } from "./transcript.ts";
 
 function copy<T>(value: T): T {
   return structuredClone(value);
@@ -136,9 +137,18 @@ export function describeFailure(error: unknown): string {
   return text;
 }
 
+export const INERT_TOOL_DENIAL = "Denied: Claude Code tools are inert; only Pi executes tools.";
+
 export class TurnRelay {
   capture: AnthropicCapture;
   used = false;
+  /** The current turn's request was sent to Anthropic, so it may have been charged. */
+  forwarded = false;
+  /**
+   * Pi's tools, served to Claude Code as an MCP server at `mcpUrl` so it can
+   * describe and request them. Calls are denied; only Pi executes tools.
+   */
+  toolInventory: readonly ToolManifestEntry[] = [];
   denied = 0;
   status?: number;
   requestId?: string;
@@ -182,6 +192,12 @@ export class TurnRelay {
     this.transformRequest = transformRequest;
     this.requestBetas = requestBetas;
     this.server = http.createServer((request, response) => {
+      // Inventory requests belong to the worker, not to a turn: Claude Code
+      // can list tools while a turn is armed or between turns.
+      if (this.isMcpRequest(request)) {
+        void this.handleMcp(request, response).catch(() => response.destroy());
+        return;
+      }
       const operation = this.handle(request, response).finally(() => this.active.delete(operation));
       this.active.add(operation);
     });
@@ -197,6 +213,7 @@ export class TurnRelay {
     if (this.active.size > 0) throw new Error("Claude Code turn relay still has an active request");
     this.capture = new AnthropicCapture(onEvent);
     this.used = false;
+    this.forwarded = false;
     this.denied = 0;
     this.status = undefined;
     this.requestId = undefined;
@@ -231,6 +248,12 @@ export class TurnRelay {
     const address = this.server.address() as AddressInfo;
     this.baseUrl = `http://127.0.0.1:${address.port}${this.prefix}`;
     return this.baseUrl;
+  }
+
+  /** Streamable HTTP MCP endpoint for Pi's inert tool inventory; available after `start()`. */
+  get mcpUrl(): string {
+    if (!this.baseUrl) throw new Error("Claude Code turn relay has not started");
+    return `${this.baseUrl}/mcp`;
   }
 
   errorText(): string {
@@ -323,6 +346,7 @@ export class TurnRelay {
         timeout: this.timeoutMs,
         autoSelectFamilyAttemptTimeout: UPSTREAM_AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT_MS,
       };
+      this.forwarded = true;
       upstreamRequest = transport.request(requestOptions);
       this.sockets.add(upstreamRequest);
       upstreamRequest.once("timeout", () => {
@@ -370,6 +394,57 @@ export class TurnRelay {
       this.sockets.delete(response);
       upstreamRequest?.destroy();
     }
+  }
+
+  private isMcpRequest(request: http.IncomingMessage): boolean {
+    const path = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
+    return path === `${this.prefix}/mcp` && !request.headers.origin;
+  }
+
+  /** Answer one MCP JSON-RPC message. Only the tool inventory is served. */
+  private async handleMcp(request: http.IncomingMessage, response: http.ServerResponse): Promise<void> {
+    if (request.method !== "POST") {
+      // No server-initiated stream: the inventory never changes for a worker.
+      response.writeHead(405, { allow: "POST" }).end();
+      return;
+    }
+    let message: { id?: unknown; method?: unknown; params?: { protocolVersion?: unknown } };
+    try {
+      message = JSON.parse((await this.readBody(request)).toString("utf8")) as typeof message;
+    } catch {
+      message = {};
+    }
+    if (!message || typeof message !== "object" || Array.isArray(message) || typeof message.method !== "string") {
+      const body = JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
+      response.writeHead(400, { "content-type": "application/json" }).end(body);
+      return;
+    }
+    if (message.id === undefined) {
+      response.writeHead(202).end();
+      return;
+    }
+
+    let reply: Record<string, unknown>;
+    if (message.method === "initialize") {
+      const requested = message.params?.protocolVersion;
+      reply = {
+        result: {
+          protocolVersion: typeof requested === "string" ? requested : "2025-06-18",
+          capabilities: { tools: {} },
+          serverInfo: { name: "pi-inert-tool-inventory", version: "1" },
+        },
+      };
+    } else if (message.method === "tools/list") {
+      reply = { result: { tools: this.toolInventory } };
+    } else if (message.method === "tools/call") {
+      reply = { result: { isError: true, content: [{ type: "text", text: INERT_TOOL_DENIAL }] } };
+    } else if (message.method === "ping") {
+      reply = { result: {} };
+    } else {
+      reply = { error: { code: -32601, message: "Method not found" } };
+    }
+    const body = JSON.stringify({ jsonrpc: "2.0", id: message.id, ...reply });
+    response.writeHead(200, { "content-type": "application/json" }).end(body);
   }
 
   private async waitForDrain(response: http.ServerResponse): Promise<void> {
