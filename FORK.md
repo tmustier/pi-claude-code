@@ -1,6 +1,6 @@
 # About this fork
 
-This is a fork of [earendil-works/pi-claude-code](https://github.com/earendil-works/pi-claude-code). The `vibes` branch is upstream `main` plus the fixes listed below, which upstream has not merged yet. [Vibes](https://github.com/tmustier/vibes) installs this branch, pinned by commit. The `main` branch is an unchanged copy of upstream.
+This is a fork of [earendil-works/pi-claude-code](https://github.com/earendil-works/pi-claude-code). Its `main` branch is upstream `main` plus the fixes listed below, which upstream has not merged yet. [Vibes](https://github.com/tmustier/vibes) installs `main`, pinned to an exact commit.
 
 When upstream merges an equivalent fix, drop it from this branch. When upstream has merged all of them, point Vibes back at upstream.
 
@@ -24,11 +24,16 @@ When upstream merges an equivalent fix, drop it from this branch. When upstream 
 
 ## Updating from upstream
 
+Merge upstream into `main`. Don't rebase.
+
+Vibes and copies of it pin this package to an exact commit, not to the branch. A merge adds to the history, so every commit that has been pinned stays on `main`. A rebase rewrites the history: the pinned commits are no longer on any branch, GitHub may stop serving them, and installs of a setup that still pins one would fail.
+
 ```sh
 git remote add upstream https://github.com/earendil-works/pi-claude-code.git  # once
 git fetch upstream
-git rebase upstream/main
+git merge upstream/main
 npm test && npm run check
+git push
 ```
 
-Then push `vibes`. Vibes moves its pin to the new commit after its own tests pass.
+Vibes moves its pin to the new commit after its own tests pass. When upstream merges one of the fixes above, remove its row from this table.
