@@ -12,15 +12,18 @@ test("fallback catalog matches Claude Code's selectable model families", () => {
     CLAUDE_CODE_MODELS.map((model) => model.id),
     [
       "default",
-      "claude-opus-5-5",
-      "claude-fable-5-1",
-      "claude-sonnet-5",
+      "claude-opus-5-6",
+      "claude-fable-5-2",
+      "claude-sonnet-5-6",
+      "claude-haiku-5-5",
       "claude-haiku-4-5-20251001",
     ],
   );
   assert.equal(nativeModel("default"), "default");
-  assert.equal(nativeModel("claude-opus-5-5"), "opus[1m]");
-  assert.equal(nativeModel("claude-sonnet-5"), "sonnet");
+  // Moving aliases such as `opus` would run a newer model than the one picked.
+  for (const id of ["claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5", "claude-haiku-4-5-20251001"]) {
+    assert.equal(nativeModel(id), id);
+  }
   assert.equal(supportsNativeToolChanges("default"), true);
   assert.equal(supportsNativeToolChanges("claude-opus-5-5"), true);
   assert.equal(supportsNativeToolChanges("claude-fable-5-1"), true);
@@ -59,6 +62,24 @@ test("maps discovered aliases to stable canonical Pi model ids", () => {
   });
   assert.equal(future.id, "claude-future-1");
   assert.equal(future.cost.input, 0);
+  assert.equal(future.contextWindow, 400_000);
+});
+
+test("gives Opus 5.6 and Sonnet 5.6 their real window before Pi's catalog lists them", () => {
+  for (const [id, name] of [["claude-opus-5-6", "Claude Opus 5.6"], ["claude-sonnet-5-6", "Claude Sonnet 5.6"]] as const) {
+    // Claude Code's description does not mention the 1M window.
+    const model = modelFromDiscovery({
+      value: id,
+      resolvedModel: id,
+      displayName: name,
+      description: "For complex work and everyday tasks",
+      supportsAdaptiveThinking: true,
+    });
+    assert.equal(model.name, name);
+    assert.equal(model.contextWindow, 1_000_000);
+    assert.equal(model.maxTokens, 128_000);
+    assert.equal(supportsNativeToolChanges(id), true);
+  }
 });
 
 test("declares the 1-hour cache lifetime Claude Code requests use on both retention tiers", () => {

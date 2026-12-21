@@ -46,7 +46,7 @@ for await (const line of input) {
   await chmod(executable, 0o755);
 
   try {
-    const model = CLAUDE_CODE_MODELS.find((candidate) => candidate.id === "claude-opus-5-5")!;
+    const model = CLAUDE_CODE_MODELS.find((candidate) => candidate.id === "claude-opus-5-6")!;
     const stream = streamClaudeCode(
       model,
       {

@@ -26,68 +26,94 @@ export interface DiscoveredClaudeModel {
 const BUILTIN_ANTHROPIC_MODELS: Record<string, Model<"anthropic-messages">> = Object.fromEntries(
   getBuiltinModels("anthropic").map((model) => [model.id, model]),
 );
+
+/** Models newer than the installed Pi's catalog, whose window and prices match the version before
+ * (checked against Pi's online catalog on 2026-12-21). Pi's own entry wins once it ships one. */
+const SAME_AS_PREVIOUS: Array<[id: string, name: string, previous: string]> = [
+  ["claude-opus-5-6", "Claude Opus 5.6", "claude-opus-5-5"],
+  ["claude-sonnet-5-6", "Claude Sonnet 5.6", "claude-sonnet-5-5"],
+];
+for (const [id, name, previous] of SAME_AS_PREVIOUS) {
+  const model = BUILTIN_ANTHROPIC_MODELS[previous];
+  if (model) BUILTIN_ANTHROPIC_MODELS[id] ??= { ...model, id, name };
+}
+
+/** Window for a model neither Pi nor Claude Code describes. If the real one is smaller, Anthropic
+ * rejects the request as too long and Pi compacts and retries (see normalizeError). */
+const UNKNOWN_CONTEXT_WINDOW = 400_000;
 const NATIVE_ROUTE_BY_ID = new Map<string, string>();
 const NATIVE_TOOL_CHANGES_BY_ID = new Map<string, boolean>();
 const ADAPTIVE_THINKING_BY_ID = new Map<string, boolean>();
 const DISABLED_THINKING_BY_ID = new Map<string, boolean>();
 
+// Routes are exact model IDs, not `opus` or `haiku`: those move to each new release, so a model
+// picked before discovery ran would silently become its successor.
 const FALLBACK_DISCOVERY: DiscoveredClaudeModel[] = [
   {
     value: "default",
-    resolvedModel: "claude-opus-5-5[1m]",
+    resolvedModel: "claude-opus-5-6",
     displayName: "Default (recommended)",
-    description: "Opus 5.5 with 1M context · Best for everyday, complex tasks",
-    supportsEffort: true,
-    supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
-    supportsAdaptiveThinking: true,
-    supportsFastMode: true,
-    supportsAutoMode: true,
-  },
-  {
-    value: "opus[1m]",
-    resolvedModel: "claude-opus-5-5[1m]",
-    displayName: "Opus (1M context)",
-    description: "Opus 5.5 with 1M context · Best for everyday, complex tasks",
-    supportsEffort: true,
-    supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
-    supportsAdaptiveThinking: true,
-    supportsFastMode: true,
-    supportsAutoMode: true,
-  },
-  {
-    value: "claude-fable-5-1[1m]",
-    resolvedModel: "claude-fable-5-1",
-    displayName: "Fable",
-    description: "Fable 5.1 · Most capable for the hardest and longest-running tasks",
+    description: "Opus 5.6 · For complex work and everyday tasks",
     supportsEffort: true,
     supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
     supportsAdaptiveThinking: true,
     supportsAutoMode: true,
   },
   {
-    value: "sonnet",
-    resolvedModel: "claude-sonnet-5",
-    displayName: "Sonnet",
-    description: "Sonnet 5 · Efficient for routine tasks",
+    value: "claude-opus-5-6",
+    resolvedModel: "claude-opus-5-6",
+    displayName: "Opus 5.6",
+    description: "For complex work and everyday tasks",
     supportsEffort: true,
     supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
     supportsAdaptiveThinking: true,
     supportsAutoMode: true,
   },
   {
-    value: "haiku",
+    value: "claude-fable-5-2",
+    resolvedModel: "claude-fable-5-2",
+    displayName: "Fable 5.2",
+    description: "For your toughest challenges",
+    supportsEffort: true,
+    supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
+    supportsAdaptiveThinking: true,
+    supportsAutoMode: true,
+  },
+  {
+    value: "claude-sonnet-5-6",
+    resolvedModel: "claude-sonnet-5-6",
+    displayName: "Sonnet 5.6",
+    description: "Most efficient for simpler tasks",
+    supportsEffort: true,
+    supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
+    supportsAdaptiveThinking: true,
+    supportsAutoMode: true,
+  },
+  {
+    value: "claude-haiku-5-5",
+    resolvedModel: "claude-haiku-5-5",
+    displayName: "Haiku 5.5",
+    description: "Fastest for quick answers",
+    supportsEffort: true,
+    supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
+    supportsAdaptiveThinking: true,
+    supportsAutoMode: true,
+  },
+  {
+    // Kept because it has no adaptive thinking, which unlisted models are assumed to support.
+    value: "claude-haiku-4-5-20251001",
     resolvedModel: "claude-haiku-4-5-20251001",
-    displayName: "Haiku",
-    description: "Haiku 4.5 · Fastest for quick answers",
+    displayName: "Haiku 4.5",
+    description: "Fastest for quick answers",
   },
 ];
 
 const ALIASES: Record<string, string> = {
-  sonnet: "claude-sonnet-5",
-  haiku: "claude-haiku-4-5-20251001",
+  sonnet: "claude-sonnet-5-6",
+  haiku: "claude-haiku-5-5",
   "claude-haiku-4-5": "claude-haiku-4-5-20251001",
-  opus: "claude-opus-5-5",
-  fable: "claude-fable-5-1",
+  opus: "claude-opus-5-6",
+  fable: "claude-fable-5-2",
 };
 
 function withoutContextSuffix(model: string): string {
@@ -114,7 +140,7 @@ function fallbackModel(info: DiscoveredClaudeModel, id: string): ClaudeCodeModel
     ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
     input: ["text", "image"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: /\b1M context\b/iu.test(info.description) ? 1_000_000 : 200_000,
+    contextWindow: /\b1M context\b/iu.test(info.description) ? 1_000_000 : UNKNOWN_CONTEXT_WINDOW,
     maxTokens: 64_000,
     promptCache: PROMPT_CACHE,
   };
