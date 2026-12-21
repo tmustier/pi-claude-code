@@ -65,8 +65,13 @@ test("maps discovered aliases to stable canonical Pi model ids", () => {
   assert.equal(future.contextWindow, 400_000);
 });
 
-test("gives Opus 5.6 and Sonnet 5.6 their real window before Pi's catalog lists them", () => {
-  for (const [id, name] of [["claude-opus-5-6", "Claude Opus 5.6"], ["claude-sonnet-5-6", "Claude Sonnet 5.6"]] as const) {
+test("a version newer than Pi's catalog inherits from the one before it", () => {
+  for (const [id, name] of [
+    ["claude-opus-5-6", "Claude Opus 5.6"],
+    ["claude-opus-5-17", "Claude Opus 5.17"],
+    ["claude-opus-97", "Claude Opus 97"],
+    ["claude-sonnet-97-1", "Claude Sonnet 97.1"],
+  ] as const) {
     // Claude Code's description does not mention the 1M window.
     const model = modelFromDiscovery({
       value: id,
@@ -75,11 +80,16 @@ test("gives Opus 5.6 and Sonnet 5.6 their real window before Pi's catalog lists 
       description: "For complex work and everyday tasks",
       supportsAdaptiveThinking: true,
     });
+    assert.equal(model.id, id);
     assert.equal(model.name, name);
     assert.equal(model.contextWindow, 1_000_000);
     assert.equal(model.maxTokens, 128_000);
+    assert.equal(nativeModel(id), id);
     assert.equal(supportsNativeToolChanges(id), true);
   }
+  // Older than anything in Pi's catalog: nothing to inherit from.
+  const old = modelFromDiscovery({ value: "claude-opus-1", displayName: "Opus 1", description: "" });
+  assert.equal(old.contextWindow, 400_000);
 });
 
 test("declares the 1-hour cache lifetime Claude Code requests use on both retention tiers", () => {

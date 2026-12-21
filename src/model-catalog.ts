@@ -27,18 +27,36 @@ const BUILTIN_ANTHROPIC_MODELS: Record<string, Model<"anthropic-messages">> = Ob
   getBuiltinModels("anthropic").map((model) => [model.id, model]),
 );
 
-/** Models newer than the installed Pi's catalog, whose window and prices match the version before
- * (checked against Pi's online catalog on 2026-12-21). Pi's own entry wins once it ships one. */
-const SAME_AS_PREVIOUS: Array<[id: string, name: string, previous: string]> = [
-  ["claude-opus-5-6", "Claude Opus 5.6", "claude-opus-5-5"],
-  ["claude-sonnet-5-6", "Claude Sonnet 5.6", "claude-sonnet-5-5"],
-];
-for (const [id, name, previous] of SAME_AS_PREVIOUS) {
-  const model = BUILTIN_ANTHROPIC_MODELS[previous];
-  if (model) BUILTIN_ANTHROPIC_MODELS[id] ??= { ...model, id, name };
+/** `claude-opus-5-6` → family `opus`, version [5, 6]. Dated and older-style IDs have no version here. */
+function familyVersion(id: string): { family: string; version: [number, number] } | undefined {
+  const match = /^claude-([a-z]+)-(\d{1,2})(?:-(\d{1,2}))?$/u.exec(id);
+  return match ? { family: match[1]!, version: [Number(match[2]), Number(match[3] ?? 0)] } : undefined;
 }
 
-/** Window for a model neither Pi nor Claude Code describes. If the real one is smaller, Anthropic
+/** Pi's entry for a model. A version newer than Pi's catalog takes the window, prices and
+ * capabilities of the version before it in its family, so a new release works the day it ships.
+ * Pi's own entry wins once it has one. */
+function builtinModel(id: string): Model<"anthropic-messages"> | undefined {
+  const exact = BUILTIN_ANTHROPIC_MODELS[id];
+  if (exact) return exact;
+  const wanted = familyVersion(id);
+  if (!wanted) return undefined;
+  const compare = (a: [number, number], b: [number, number]) => a[0] - b[0] || a[1] - b[1];
+  const previous = Object.values(BUILTIN_ANTHROPIC_MODELS)
+    .flatMap((model) => {
+      const known = familyVersion(model.id);
+      return known?.family === wanted.family && compare(known.version, wanted.version) < 0
+        ? [{ model, version: known.version }]
+        : [];
+    })
+    .sort((a, b) => compare(b.version, a.version))[0]?.model;
+  if (!previous) return undefined;
+  const family = wanted.family[0]!.toUpperCase() + wanted.family.slice(1);
+  const version = id.split("-").slice(2).join(".");
+  return { ...previous, id, name: `Claude ${family} ${version}` };
+}
+
+/** Window for a model from a family Pi does not know. If the real one is smaller, Anthropic
  * rejects the request as too long and Pi compacts and retries (see normalizeError). */
 const UNKNOWN_CONTEXT_WINDOW = 400_000;
 const NATIVE_ROUTE_BY_ID = new Map<string, string>();
@@ -169,7 +187,7 @@ function fromBuiltin(info: DiscoveredClaudeModel, id: string, builtin: Model<"an
 export function modelFromDiscovery(info: DiscoveredClaudeModel): ClaudeCodeModel {
   const id = canonicalModelId(info);
   const builtinId = id === "default" ? withoutContextSuffix(info.resolvedModel || "") : id;
-  const builtin = BUILTIN_ANTHROPIC_MODELS[builtinId];
+  const builtin = builtinModel(builtinId);
   NATIVE_ROUTE_BY_ID.set(id, info.value);
   NATIVE_TOOL_CHANGES_BY_ID.set(id, builtin?.compat?.supportsMidConvoToolChanges === true);
   ADAPTIVE_THINKING_BY_ID.set(id, info.supportsAdaptiveThinking === true);
@@ -208,7 +226,7 @@ export function supportsDisabledThinking(model: string): boolean {
   const canonical = canonicalRoute(model);
   const known = DISABLED_THINKING_BY_ID.get(model) ?? DISABLED_THINKING_BY_ID.get(canonical);
   if (known !== undefined) return known;
-  const builtin = BUILTIN_ANTHROPIC_MODELS[canonical];
+  const builtin = builtinModel(canonical);
   return builtin ? builtin.thinkingLevelMap?.off !== null : !supportsAdaptiveThinking(model);
 }
 
@@ -218,7 +236,7 @@ export function supportsNativeToolChanges(model: string): boolean {
   return (
     NATIVE_TOOL_CHANGES_BY_ID.get(model) ??
     NATIVE_TOOL_CHANGES_BY_ID.get(canonical) ??
-    BUILTIN_ANTHROPIC_MODELS[canonical]?.compat?.supportsMidConvoToolChanges === true
+    builtinModel(canonical)?.compat?.supportsMidConvoToolChanges === true
   );
 }
 
