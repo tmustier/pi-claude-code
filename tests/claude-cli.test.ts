@@ -277,7 +277,7 @@ test("moves a new date reminder to the end so warm and fresh turns share a prefi
   assert.deepEqual(marked(warm), [3, 5]);
 });
 
-test("keeps only the newest date reminder and the rest of its system message", () => {
+test("keeps only the newest date reminder and drops notes a fresh process would not have", () => {
   const environment = { role: "system", content: "environment reminder\nToday's date is 2026-11-25." };
   const canonical = [
     { role: "user", content: [text("first")] },
@@ -302,11 +302,48 @@ test("keeps only the newest date reminder and the rest of its system message", (
     environment,
     canonical[1],
     canonical[2],
-    { role: "system", content: [text("parallel tool nudge")] },
+    // A fresh process would not have the earlier nudge here, so it is not sent from here either.
     canonical[3],
     canonical[4],
     { role: "system", content: "Today's date is 2026-11-27." },
   ]);
+});
+
+test("sends the same request from a running and a restarted process after the date changes", () => {
+  // Claude Code 2.1.358, observed 2026-12-25: a process running at midnight adds this note where
+  // that turn ended and keeps it there. A process started later says "Today's date is ..." at the end.
+  const changed =
+    "The date has changed. Today's date is now 2026-12-26. No need to announce the new date — the user's own clock shows it.";
+  const environment = { role: "system", content: "environment reminder\nToday's date is 2026-12-25." };
+  const first = { role: "user", content: [text("first")] };
+  const answer = { role: "assistant", content: [text("answer")] };
+  const second = { role: "user", content: [text("second")] };
+  const reply = { role: "assistant", content: [text("reply")] };
+  const third = { role: "user", content: [text("third")] };
+  const history = [first, answer, second, reply, third];
+
+  // The turn that crosses midnight: the note follows the newest message, after the final breakpoint.
+  const crossing = rewrite(
+    [first, environment, answer, second, { role: "system", content: [text(changed)] }],
+    framesFor([first, answer, second]),
+    [environment],
+  );
+  assert.deepEqual(withoutMarkers(crossing.at(-1)), { role: "system", content: [text(changed)] });
+
+  const running = rewrite(
+    [first, environment, answer, second, { role: "system", content: changed }, reply, third],
+    framesFor(history),
+    [environment],
+  );
+  const restarted = rewrite(
+    [first, environment, answer, second, reply, third, { role: "system", content: "Today's date is 2026-12-26." }],
+    framesFor(history),
+    [environment],
+  );
+  assert.deepEqual(running, restarted);
+  assert.deepEqual(withoutMarkers(running), [first, environment, answer, second, reply, third, { role: "system", content: "Today's date is 2026-12-26." }]);
+  // What the crossing turn cached, up to its last user message, is still the start of the next request.
+  assert.deepEqual(withoutMarkers(running.slice(0, crossing.length - 1)), withoutMarkers(crossing.slice(0, -1)));
 });
 
 test("strips reminders when the first user message carries none (issue #27)", () => {

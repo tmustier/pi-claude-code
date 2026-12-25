@@ -1058,51 +1058,73 @@ function withoutRepeatedSystemMessages(messages: NativeRequestMessage[]): Native
   });
 }
 
-const DATE_REMINDER = /^Today's date is \d{4}-\d{2}-\d{2}\.$/u;
+const DATE_NOTE = /Today's date is (?:now )?(\d{4}-\d{2}-\d{2})/u;
 
-/** The text of a block that holds only Claude Code's date reminder. */
-function dateReminderText(block: unknown): string | undefined {
-  const text = isBlock(block) && block.type === "text" && typeof block.text === "string" ? block.text.trim() : "";
+/** The date a block announces. Claude Code words it differently when the date changes under a running process. */
+function announcedDate(block: unknown): string | undefined {
+  const text = typeof block === "string" ? block : isBlock(block) && typeof block.text === "string" ? block.text : "";
 
-  return DATE_REMINDER.test(text) ? text : undefined;
+  return DATE_NOTE.exec(text)?.[1];
+}
+
+function contentBlocks(content: unknown): unknown[] {
+  return typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content : [];
 }
 
 /**
- * Move Claude Code's newest date reminder to the end of the request. After the
- * date changes, the reminder no longer repeats the leading block, and a warm
- * process keeps it where its previous request ended while a fresh one appends
- * it after the newest message. At the end, after the final cache breakpoint,
- * both layouts share the prefix and the model still learns the new date.
- * Older date reminders past the leading block, and one that repeats the
- * leading block, are dropped.
+ * Lay out Claude Code's own notes as a fresh process would send them: only
+ * after the newest message. A running process keeps each note where the turn
+ * that produced it ended (a date change, a nudge after parallel tool calls),
+ * while a process that replays the same history has none there. Left in
+ * place, a note changes the request prefix on the next restart or side
+ * request and the prompt cache misses from that point.
+ *
+ * Notes after the newest message stay. Earlier ones are dropped, except that
+ * the newest date they announce is restated at the end, in the words a fresh
+ * process uses, unless a later note or the leading block already gives it.
+ * Everything here sits after the final cache breakpoint.
+ *
+ * This runs before Pi's own system history is restored, so every system
+ * message past the leading block is Claude Code's.
  */
-function withDateReminderAtEnd(messages: NativeRequestMessage[]): NativeRequestMessage[] {
+function withNativeNotesAtEnd(messages: NativeRequestMessage[]): NativeRequestMessage[] {
   const leadingEnd = leadingSystemEnd(messages);
-  const dates: string[] = [];
-  const output = messages.flatMap((message, index) => {
-    const blocks = typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
+  const newest = messages.findLastIndex((message) => message.role !== "system");
+  const trailingStart = Math.max(newest + 1, leadingEnd);
+  const leadingText = leadingSystemText(messages);
 
-    if (index < leadingEnd || message.role !== "system" || !Array.isArray(blocks)) {
-      return [message];
+  let date: string | undefined;
+  const output: NativeRequestMessage[] = [];
+  for (const [index, message] of messages.entries()) {
+    if (index < leadingEnd || message.role !== "system") {
+      output.push(message);
+      continue;
     }
-
-    const rest = blocks.filter((block) => dateReminderText(block) === undefined);
-    dates.push(...blocks.map(dateReminderText).filter((date) => date !== undefined));
-
-    if (rest.length === blocks.length) {
-      return [message];
+    const blocks = contentBlocks(message.content);
+    const dates = blocks.map(announcedDate).filter((value) => value !== undefined);
+    if (index < trailingStart) {
+      date = dates.at(-1) ?? date;
+      continue;
     }
-
-    return rest.length ? [{ ...message, content: rest }] : [];
-  });
-
-  const newest = dates.at(-1);
-
-  if (!newest || leadingSystemText(messages).includes(newest)) {
-    return output;
+    if (dates.length === 0) {
+      output.push(message);
+      continue;
+    }
+    // A trailing note that announces a date supersedes any earlier one.
+    date = undefined;
+    const current = dates.at(-1)!;
+    const kept = leadingText.includes(current)
+      ? blocks.filter((block) => announcedDate(block) === undefined)
+      : blocks.filter((block) => {
+          const announced = announcedDate(block);
+          return announced === undefined || announced === current;
+        });
+    if (kept.length === blocks.length) output.push(message);
+    else if (kept.length) output.push({ ...message, content: kept });
   }
 
-  return [...output, { role: "system", content: newest }];
+  if (date && !leadingText.includes(date)) output.push({ role: "system", content: `Today's date is ${date}.` });
+  return output;
 }
 
 export function rewriteInitialRequest(
@@ -1136,7 +1158,7 @@ export function rewriteInitialRequest(
     messages.splice(1, systemEnd - 1, ...(structuredClone(initialSystemMessages) as NativeRequestMessage[]));
   }
   if (messages) {
-    messages = withDateReminderAtEnd(withoutRepeatedSystemMessages(messages));
+    messages = withNativeNotesAtEnd(withoutRepeatedSystemMessages(messages));
     payload.messages = messages;
   }
 
