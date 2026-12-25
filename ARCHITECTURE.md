@@ -69,8 +69,10 @@ continuations reuse one: the new request must be the last one plus its reply
 and one new user or tool-result message. Branches, edits, configuration
 changes, and errors fall back to a fresh process, which replays Pi's full
 conversation. Each conversation keeps at most one warm process, which closes
-after five minutes unused. Side requests (`cacheReadPrefix`) run on a one-shot
-process and leave the conversation's warm process alone.
+after five minutes unused. A request without a session ID, such as a side
+question about a conversation, runs on a one-shot process and leaves the warm
+processes alone. To read the conversation's cache, a side request copies the
+conversation's last request in Pi's `onPayload` hook and adds its question.
 
 Tool calls continue on the warm process too. After a tool call, Claude Code's
 own history holds its denial of the inert MCP call as the tool result, and the

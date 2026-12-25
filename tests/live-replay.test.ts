@@ -214,7 +214,7 @@ for (const modelId of ["claude-opus-5-6", "claude-sonnet-5-6"]) {
       // A side question about the conversation must start with everything the previous request sent.
       sideQuestion = true;
       const question: Message = { role: "user", content: [{ type: "text", text: "Side question?" }], timestamp: 1 };
-      await ask([...histories[turn]!, question], `side-${turn}`, { cacheReadPrefix: true });
+      await ask([...histories[turn]!, question], `side-${turn}`);
       sideQuestion = false;
       await closeClaudeProcesses();
       const [side] = taken();

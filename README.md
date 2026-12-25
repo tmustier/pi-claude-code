@@ -75,11 +75,6 @@ changed Claude Code's saved login, and whether macOS is refusing Pi the login
 keychain, as it does over SSH. The status file keeps these times. The models
 leave the list only when Claude Code is not installed.
 
-On macOS, login checks run inside the system `script` utility's temporary
-terminal. This avoids a Claude Code shutdown hang with piped output; conversation
-workers and model discovery still use their normal stream-json pipes. The
-terminal transcript is not saved.
-
 ## Configuration
 
 These environment variables are optional:

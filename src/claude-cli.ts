@@ -4,7 +4,6 @@ import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { stripVTControlCharacters } from "node:util";
 import { spawn, type ChildProcess } from "node:child_process";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
 import { TurnRelay } from "./turn-relay.ts";
@@ -69,8 +68,6 @@ export interface RunClaudeInput {
   /** Called with Anthropic's response status and headers, before the body is read. */
   onResponse?: (status: number, headers: Record<string, string>) => void | Promise<void>;
   disablePromptCaching?: boolean;
-  /** Put the last breakpoint before the final user block, so a side question reads the parent's cache without writing itself. */
-  cacheReadPrefix?: boolean;
   /** Pi session whose linear continuation may reuse a warm Claude process. */
   sessionId?: string;
 }
@@ -179,19 +176,9 @@ export async function captureProcess(
   env: Record<string, string>,
   signal?: AbortSignal,
   timeoutMs = 20_000,
-  terminal = false,
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   signal?.throwIfAborted();
-  // Recent macOS Claude Code auth status can print its JSON and then hang
-  // while shutting down its terminal renderer when all stdio is piped. BSD
-  // script supplies a controlling terminal without involving a shell. Keep
-  // this specific to status probes; stream-json workers must retain pipes.
-  const useTerminal = terminal && process.platform === "darwin";
-  const child = spawnCommand(
-    useTerminal ? "/usr/bin/script" : command,
-    useTerminal ? ["-q", "/dev/null", command, ...args] : args,
-    { env, detached: useTerminal, stdio: ["ignore", "pipe", "pipe"] },
-  );
+  const child = spawnCommand(command, args, { env, stdio: ["ignore", "pipe", "pipe"] });
   let stdout = "";
   let stderr = "";
   child.stdout?.setEncoding("utf8");
@@ -217,14 +204,13 @@ function outputTail(text: string, limit = 500): string {
   return trimmed.length > limit ? `...${trimmed.slice(-limit)}` : trimmed;
 }
 
-/** Parse status JSON, tolerating terminal setup/cleanup around the payload. */
+/** Parse the `claude auth status` payload, tolerating leading non-JSON noise. */
 function statusPayload(stdout: string): Record<string, unknown> | undefined {
-  const text = stripVTControlCharacters(stdout).trim();
+  const text = stdout.trim();
   if (!text) return undefined;
   const candidates = [text];
   const brace = text.indexOf("{");
-  const end = text.lastIndexOf("}");
-  if (brace >= 0 && end >= brace) candidates.push(text.slice(brace, end + 1));
+  if (brace > 0) candidates.push(text.slice(brace));
   for (const candidate of candidates) {
     try {
       const parsed: unknown = JSON.parse(candidate);
@@ -246,7 +232,7 @@ export async function getClaudeStatus(
 
   let result: { code: number; stdout: string; stderr: string };
   try {
-    result = await captureProcess(command, ["auth", "status", "--json"], env, signal, undefined, true);
+    result = await captureProcess(command, ["auth", "status", "--json"], env, signal);
   } catch (error) {
     if (signal?.aborted) throw error;
     const message = error instanceof Error ? error.message : String(error);
@@ -798,31 +784,6 @@ function setReplayCacheBreakpoints(messages: NativeRequestMessage[]): void {
 /** Anthropic rejects cache_control on thinking blocks. */
 const UNMARKABLE_BLOCK_TYPES = new Set(["thinking", "redacted_thinking"]);
 
-/**
- * Move the final breakpoint off a side request's own question (the last block
- * of the last user message) onto the block before it, which ends the prefix
- * the parent conversation already cached.
- */
-function setPrefixCacheBreakpoint(messages: NativeRequestMessage[]): number | undefined {
-  const questionMessage = messages.findLastIndex((message) => message.role === "user");
-  if (questionMessage < 0) return undefined;
-  for (const message of messages.slice(questionMessage + 1)) message.content = withoutBlockMarkers(message.content);
-  const question = messages[questionMessage]!.content as unknown[];
-  delete (question.at(-1) as ContentBlock).cache_control;
-
-  for (let index = questionMessage; index >= 0; index--) {
-    const content = messages[index]!.content;
-    if (!Array.isArray(content)) continue;
-    const blocks = index === questionMessage ? content.slice(0, -1) : content;
-    const prefixEnd = blocks.findLast((block) => isBlock(block) && !UNMARKABLE_BLOCK_TYPES.has(String(block.type)));
-    if (isBlock(prefixEnd)) {
-      prefixEnd.cache_control = { type: "ephemeral", ttl: "1h" };
-      return index;
-    }
-  }
-  return undefined;
-}
-
 const MAX_CACHE_BREAKPOINTS = 4;
 
 /** Count cache markers on blocks. A tool argument or schema key named `cache_control` is data, not a marker. */
@@ -842,9 +803,9 @@ function countBlockMarkers(blocks: unknown): number {
  */
 function capCacheBreakpoints(
   payload: { tools?: unknown; system?: unknown; messages?: NativeRequestMessage[] },
-  keepFrom = (payload.messages?.length ?? 0) - 1,
 ): void {
   const messages = payload.messages ?? [];
+  const keepFrom = messages.length - 1;
   let total =
     countBlockMarkers(payload.tools) +
     countBlockMarkers(payload.system) +
@@ -1137,7 +1098,6 @@ export function rewriteInitialRequest(
   initialSystemMessages: unknown[] | undefined,
   nativeSystemInjections?: NativeSystemInjection[],
   disablePromptCaching?: boolean,
-  cacheReadPrefix?: boolean,
 ): Buffer {
   const payload = JSON.parse(body.toString("utf8")) as {
     cache_control?: unknown;
@@ -1182,12 +1142,7 @@ export function rewriteInitialRequest(
     }
   } else {
     if (initialSystemMessages?.length || nativeSystemInjections) setReplayCacheBreakpoints(messages!);
-    if (cacheReadPrefix) {
-      // Keep the prefix marker, which may sit in a message before the question.
-      capCacheBreakpoints(payload, setPrefixCacheBreakpoint(messages!) ?? messages!.length - 1);
-    } else {
-      capCacheBreakpoints(payload);
-    }
+    capCacheBreakpoints(payload);
   }
 
   return Buffer.from(JSON.stringify(payload));
@@ -1428,7 +1383,6 @@ class ClaudeProcess {
           input.initialSystemMessages,
           input.nativeSystemInjections,
           input.disablePromptCaching,
-          input.cacheReadPrefix,
         );
         if (!input.onPayload) return rewritten;
         // Pi's request hook: extensions see the request Anthropic will receive, and may replace it.
@@ -1639,10 +1593,7 @@ async function discardProcess(acquired: AcquiredProcess): Promise<void> {
 
 async function acquireProcess(input: RunClaudeInput, plan: ClaudeLaunchPlan): Promise<AcquiredProcess> {
   return withManagerLock(async () => {
-    // A side request (cacheReadPrefix) asks a one-off question about the
-    // conversation; it must neither continue nor replace the conversation's
-    // warm process, so it runs on a one-shot process.
-    const sessionId = input.cacheReadPrefix ? undefined : input.sessionId;
+    const sessionId = input.sessionId;
     const cached = sessionId ? processCache.get(sessionId) : undefined;
     if (cached && !cached.busy) {
       cached.clearExpiryTimer();
