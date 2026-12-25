@@ -106,10 +106,22 @@ tool execution. In particular, it:
   to the original. Workers also disable auto-memory and CLAUDE.md loading, so
   those reminders are not created in the first place. If a request no longer
   lines up with Pi's history, the turn fails rather than sending a guess;
+- relies on replayed assistant frames carrying the model that answered
+  (`responseModel`, recorded from `message_start`, else Pi's stored
+  `message.model`). Claude Code drops signed thinking from replayed turns it
+  cannot attribute to the running model (no tag, `default`, or another
+  model), so without the tag every step re-reasons from scratch. Because the
+  tag passes that filter, `prepareMessages` is the only guard against
+  replaying another model's signatures. Symptom if a future Claude Code
+  changes this: requests carry no thinking in their history and runs take
+  more, smaller steps;
 - records Claude Code's initial native system messages (environment, date),
-  then restores their stable layout during full-history replay. It also adjusts
-  cache breakpoints so tool rounds do not continually invalidate the
-  prompt-cache prefix;
+  then restores their stable layout during full-history replay. When the date
+  changes during a session, it moves the newest date reminder to the end of the
+  request and drops older ones, so warm and fresh turns share a prefix. It also
+  adjusts cache breakpoints so tool rounds do not continually invalidate the
+  prompt-cache prefix, and keeps the final breakpoint off trailing system
+  messages;
 - injects supported mid-conversation tool additions and removals at their
   original assistant boundaries and adds the corresponding Anthropic beta
   header; and
@@ -120,6 +132,9 @@ tool execution. In particular, it:
 
 Tool schemas are normalized for Claude Code. Nullable variants and schema
 composition such as `oneOf`, `allOf`, and `anyOf` may be simplified or removed.
+
+Tool names outside `[A-Za-z0-9_-]{1,50}` get a stable alias in Claude Code's
+inventory and history. Pi receives calls under the original tool name.
 
 Exact mid-conversation tool additions and removals, including prompt-cache
 preservation, work only on supported models. Other cases fall back to the
