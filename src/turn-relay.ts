@@ -170,7 +170,8 @@ export class TurnRelay {
   private cancelled = false;
   private closed = false;
   private baseUrl?: string;
-  private transformRequest?: (body: Buffer) => Buffer;
+  private transformRequest?: (body: Buffer) => Buffer | Promise<Buffer>;
+  private onResponse?: (status: number, headers: Record<string, string>) => void | Promise<void>;
   private requestBetas: string[] = [];
 
   constructor(
@@ -209,8 +210,9 @@ export class TurnRelay {
   /** Arm the persistent relay for one new Claude turn. */
   beginTurn(
     onEvent?: (event: AnthropicStreamEvent) => void,
-    transformRequest?: (body: Buffer) => Buffer,
+    transformRequest?: (body: Buffer) => Buffer | Promise<Buffer>,
     requestBetas: string[] = [],
+    onResponse?: (status: number, headers: Record<string, string>) => void | Promise<void>,
   ): void {
     if (this.closed) throw new Error("Claude Code turn relay is closed");
     if (this.active.size > 0) throw new Error("Claude Code turn relay still has an active request");
@@ -226,6 +228,7 @@ export class TurnRelay {
     this.originalRequestBody = undefined;
     this.requestBody = undefined;
     this.transformRequest = transformRequest;
+    this.onResponse = onResponse;
     this.requestBetas = requestBetas;
     this.cancelled = false;
   }
@@ -315,7 +318,7 @@ export class TurnRelay {
     try {
       let body = await this.readBody(request);
       this.originalRequestBody = Buffer.from(body);
-      if (this.transformRequest) body = this.transformRequest(body);
+      if (this.transformRequest) body = await this.transformRequest(body);
       this.requestBody = Buffer.from(body);
       if (this.cancelled) return;
 
@@ -367,6 +370,14 @@ export class TurnRelay {
       this.status = upstreamResponse.statusCode;
       this.requestId =
         String(upstreamResponse.headers["request-id"] ?? upstreamResponse.headers["x-request-id"] ?? "") || undefined;
+
+      if (this.onResponse) {
+        const seen: Record<string, string> = {};
+        for (const [name, value] of Object.entries(upstreamResponse.headers)) {
+          if (value !== undefined) seen[name] = Array.isArray(value) ? value.join(", ") : value;
+        }
+        await this.onResponse(upstreamResponse.statusCode ?? 0, seen);
+      }
 
       const responseHeaders: http.OutgoingHttpHeaders = {};
       for (const [name, value] of Object.entries(upstreamResponse.headers)) {

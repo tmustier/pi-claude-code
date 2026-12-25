@@ -64,6 +64,10 @@ export interface RunClaudeInput {
   /** Beta features appended to Claude Code's own request header by the turn relay. */
   betas?: string[];
   onEvent?: (event: AnthropicStreamEvent) => void;
+  /** Called with the final Anthropic request before it is sent. A returned value replaces it. */
+  onPayload?: (payload: unknown) => unknown | Promise<unknown>;
+  /** Called with Anthropic's response status and headers, before the body is read. */
+  onResponse?: (status: number, headers: Record<string, string>) => void | Promise<void>;
   disablePromptCaching?: boolean;
   /** Put the last breakpoint before the final user block, so a side question reads the parent's cache without writing itself. */
   cacheReadPrefix?: boolean;
@@ -1417,15 +1421,22 @@ class ClaudeProcess {
     };
     this.relay.beginTurn(
       deliver,
-      (body) => rewriteInitialRequest(
-        body,
-        input.frames,
-        input.initialSystemMessages,
-        input.nativeSystemInjections,
-        input.disablePromptCaching,
-        input.cacheReadPrefix,
-      ),
+      async (body) => {
+        const rewritten = rewriteInitialRequest(
+          body,
+          input.frames,
+          input.initialSystemMessages,
+          input.nativeSystemInjections,
+          input.disablePromptCaching,
+          input.cacheReadPrefix,
+        );
+        if (!input.onPayload) return rewritten;
+        // Pi's request hook: extensions see the request Anthropic will receive, and may replace it.
+        const replaced = await input.onPayload(JSON.parse(rewritten.toString("utf8")));
+        return replaced === undefined ? rewritten : Buffer.from(JSON.stringify(replaced));
+      },
       input.betas,
+      input.onResponse,
     );
 
     const abort = () => {

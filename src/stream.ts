@@ -331,7 +331,11 @@ export function normalizeError(error: unknown): string {
 }
 
 /** Side requests (e.g. You Should Know) pass `cacheReadPrefix: true` to read the parent's cache without writing their own question. */
-export type ClaudeCodeStreamOptions = SimpleStreamOptions & { cacheReadPrefix?: boolean };
+export type ClaudeCodeStreamOptions = SimpleStreamOptions & {
+  cacheReadPrefix?: boolean;
+  /** Where the turn relay sends requests, for tests against a local stand-in. HTTPS, or HTTP on loopback. */
+  upstreamUrl?: string;
+};
 
 export function streamClaudeCode(
   model: Model<any>,
@@ -393,6 +397,9 @@ export function streamClaudeCode(
         cacheReadPrefix: options?.cacheReadPrefix === true,
         sessionId: options?.cacheRetention === "none" ? undefined : options?.sessionId,
         onEvent: (event) => translator.event(event),
+        onPayload: options?.onPayload && ((payload) => options.onPayload!(payload, model)),
+        onResponse: options?.onResponse && ((status, headers) => options.onResponse!({ status, headers }, model)),
+        upstreamUrl: options?.upstreamUrl,
       });
       translator.finish(response.message, response.usage, response.initialSystemMessages);
       output.providerThinkingLevel = options?.reasoning;

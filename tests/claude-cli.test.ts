@@ -1795,3 +1795,63 @@ test("reports a transient upstream stream error as retryable and keeps others no
   assert.match(invalid.message, /Incomplete Claude Code upstream response \(status 200.*upstream said: invalid_request_error: bad request/);
   assert.equal(invalid.retryable, false);
 });
+
+test("hands Pi the request it is about to send, and the response status", async () => {
+  const received: Array<{ messages: WireMessage[]; marked?: boolean }> = [];
+  const upstream = http.createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    received.push(JSON.parse(body) as { messages: WireMessage[] });
+    const usage = { input_tokens: 2, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+    const events = [
+      { type: "message_start", message: { id: "m_1", role: "assistant", content: [], usage } },
+      { type: "content_block_start", index: 0, content_block: { type: "text", text: "done" } },
+      { type: "content_block_stop", index: 0 },
+      { type: "message_delta", delta: { stop_reason: "end_turn" }, usage },
+      { type: "message_stop" },
+    ];
+    response.writeHead(200, { "content-type": "text/event-stream", "request-id": "req_hook" });
+    response.end(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""));
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const port = (upstream.address() as { port: number }).port;
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-claude-code-hook-")));
+  const executable = join(root, "fake-claude.mjs");
+  await writeFile(executable, HIDDEN_HISTORY_CLAUDE, "utf8");
+  await chmod(executable, 0o755);
+  const run = (onPayload: (payload: unknown) => unknown, onResponse?: (status: number, headers: Record<string, string>) => void) =>
+    runClaudeRequest({
+      model: "sonnet",
+      cwd: root,
+      frames: [userFrame("start")],
+      systemPrompt: "system",
+      manifest: [],
+      extraBody: { tools: [] },
+      env: { PI_CLAUDE_CODE_COMMAND: executable, PROCESS_LOG: join(root, "processes.log") },
+      upstreamUrl: `http://127.0.0.1:${port}`,
+      timeoutMs: 5_000,
+      onPayload,
+      onResponse,
+    });
+
+  try {
+    // The hook sees the request after reminders are stripped: exactly what Anthropic receives.
+    const seen: unknown[] = [];
+    const responses: Array<[number, string | undefined]> = [];
+    await run(
+      (payload) => void seen.push(structuredClone(payload)),
+      (status, headers) => void responses.push([status, headers["request-id"]]),
+    );
+    assert.deepEqual(seen, received);
+    assert.deepEqual(responses, [[200, "req_hook"]]);
+
+    // A returned payload replaces the request.
+    await run((payload) => ({ ...(payload as object), marked: true }));
+    assert.equal(received[1]?.marked, true);
+  } finally {
+    await closeClaudeProcesses();
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
+  }
+});

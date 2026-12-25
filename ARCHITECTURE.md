@@ -78,9 +78,23 @@ next frame adds Pi's real result. That hidden history never reaches Anthropic:
 the relay rebuilds every user message, tool results included, from Pi's
 history before forwarding (see below). If the warm process's request no longer
 lines up with Pi's history, the relay fails the turn before anything is sent,
-and the turn is replayed once on a fresh process. Verified with Claude Code
-2.1.336: the request a warm process sends after tool calls is identical to the
-one a fresh replay sends.
+and the turn is replayed once on a fresh process.
+
+The five-minute limit is safe only while a fresh process sends the request the
+warm one would have sent: Anthropic keeps the prompt cache for an hour, so a
+restart that changes the request loses cache that was still there. Fake
+processes cannot show this, because Claude Code decides what to keep of a
+replayed history and it updates itself. `tests/live-replay.test.ts` checks it
+against the installed Claude Code and a local stand-in for Anthropic, for a
+restarted process and for a side request, over thinking, redacted thinking,
+parallel tool calls, an image result and an error result:
+
+```sh
+PI_CLAUDE_CODE_LIVE_TESTS=1 npm test
+```
+
+It uses no tokens. Run it after Claude Code updates. Last verified with Claude
+Code 2.1.358.
 
 ## Local turn relay
 
@@ -116,15 +130,22 @@ tool execution. In particular, it:
   changes this: requests carry no thinking in their history and runs take
   more, smaller steps;
 - records Claude Code's initial native system messages (environment, date),
-  then restores their stable layout during full-history replay. When the date
-  changes during a session, it moves the newest date reminder to the end of the
-  request and drops older ones, so warm and fresh turns share a prefix. It also
+  then restores their stable layout during full-history replay. It lays out
+  Claude Code's later notes as a fresh process would send them: only after the
+  newest message. A running process keeps a note where the turn that produced
+  it ended (the date changing, a nudge after parallel tool calls), and a
+  restarted one has none there, so earlier notes are dropped and the newest
+  date is restated at the end, so warm and fresh turns share a prefix. It also
   adjusts cache breakpoints so tool rounds do not continually invalidate the
   prompt-cache prefix, and keeps the final breakpoint off trailing system
   messages;
 - injects supported mid-conversation tool additions and removals at their
   original assistant boundaries and adds the corresponding Anthropic beta
-  header; and
+  header;
+- hands Pi's `onPayload` hook the rewritten request before sending it, and
+  Pi's `onResponse` hook the response status and headers, as Pi's own providers
+  do. Extensions on `before_provider_request` therefore see what Anthropic
+  receives, and a payload they return replaces it; and
 - ties cancellation to the active upstream socket as well as the Claude Code
   process.
 
