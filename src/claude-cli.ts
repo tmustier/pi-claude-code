@@ -1451,6 +1451,7 @@ class ClaudeProcess {
           let detail = `status ${this.relay.status ?? "unknown"}, capture ${this.relay.capture.complete ? "complete" : "incomplete"}`;
           if (this.relay.failure) detail += `, relay failure ${this.relay.failure}`;
           if (this.relay.denied) detail += `, native retries denied ${this.relay.denied}`;
+          if (this.relay.resends) detail += `, upload rejected and resent ${this.relay.resends} times`;
           const upstreamError = this.relay.errorText();
           if (upstreamError) detail += `, upstream said: ${upstreamError.slice(0, 500)}`;
           // Claude Code's native retries are off, so Pi's retry classifier is the

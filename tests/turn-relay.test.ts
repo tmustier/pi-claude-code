@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import * as http from "node:http";
 import test from "node:test";
-import { describeFailure, TurnRelay } from "../src/turn-relay.ts";
+import { describeFailure, TurnRelay, uploadRejected } from "../src/turn-relay.ts";
 
 function listen(server: http.Server): Promise<number> {
   return new Promise((resolve) => {
@@ -292,4 +292,120 @@ test("serves Pi's tool inventory as an inert MCP server beside the Messages rout
   } finally {
     await relay.close();
   }
+});
+
+const SSE_REPLY = [
+  { type: "message_start", message: { id: "m1", role: "assistant", content: [], usage: { input_tokens: 2, output_tokens: 1 } } },
+  { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+  { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "hello" } },
+  { type: "content_block_stop", index: 0 },
+  { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { input_tokens: 2, output_tokens: 1 } },
+  { type: "message_stop" },
+]
+  .map((event) => `data: ${JSON.stringify(event)}\n\n`)
+  .join("");
+
+// Large enough that the sender is still writing when the upstream closes the connection.
+const LARGE_BODY = JSON.stringify({ model: "m", padding: "x".repeat(24_000_000) });
+
+test("sends a request again when the upstream drops the connection part-way through the upload", async () => {
+  const received: number[] = [];
+  const upstream = http.createServer(async (request, response) => {
+    const attempt = received.push(0);
+    if (attempt === 1) {
+      // What a server does on a corrupted TLS record: stop reading and close.
+      request.once("data", () => request.socket.destroy());
+      return;
+    }
+    for await (const chunk of request) received[attempt - 1] += chunk.length;
+    response.writeHead(200, { "content-type": "text/event-stream" }).end(SSE_REPLY);
+  });
+  const relay = new TurnRelay(`http://127.0.0.1:${await listen(upstream)}`, 10_000);
+  try {
+    const baseUrl = await relay.start();
+    const response = await fetch(`${baseUrl}/v1/messages`, { method: "POST", body: LARGE_BODY });
+    assert.equal(response.status, 200);
+    await response.text();
+    await relay.settled();
+
+    assert.equal(relay.resends, 1);
+    assert.equal(received.length, 2);
+    assert.equal(received[1], Buffer.byteLength(LARGE_BODY), "the second attempt carries the whole request");
+    assert.equal(relay.upstreamFailed, false);
+    assert.equal(relay.capture.complete, true);
+  } finally {
+    await relay.close();
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  }
+});
+
+test("gives up after two more attempts when every upload is dropped", async () => {
+  let attempts = 0;
+  const upstream = http.createServer((request) => {
+    attempts += 1;
+    request.once("data", () => request.socket.destroy());
+  });
+  const relay = new TurnRelay(`http://127.0.0.1:${await listen(upstream)}`, 10_000);
+  try {
+    const baseUrl = await relay.start();
+    const response = await fetch(`${baseUrl}/v1/messages`, { method: "POST", body: LARGE_BODY });
+    assert.equal(response.status, 502);
+    await response.text();
+    await relay.settled();
+
+    assert.equal(attempts, 3);
+    assert.equal(relay.resends, 2);
+    assert.equal(relay.upstreamFailed, true);
+    assert.match(relay.failure ?? "", /EPIPE|ECONNRESET/);
+  } finally {
+    await relay.close();
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  }
+});
+
+test("does not send a request again once the upstream has received all of it", async () => {
+  let attempts = 0;
+  const upstream = http.createServer(async (request) => {
+    attempts += 1;
+    for await (const _chunk of request);
+    // The whole request arrived, so the server may be acting on it.
+    request.socket.destroy();
+  });
+  const relay = new TurnRelay(`http://127.0.0.1:${await listen(upstream)}`, 10_000);
+  try {
+    const baseUrl = await relay.start();
+    const response = await fetch(`${baseUrl}/v1/messages`, { method: "POST", body: LARGE_BODY });
+    assert.equal(response.status, 502);
+    await response.text();
+    await relay.settled();
+
+    assert.equal(attempts, 1);
+    assert.equal(relay.resends, 0);
+    assert.equal(relay.upstreamFailed, true);
+  } finally {
+    await relay.close();
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  }
+});
+
+test("recognises a rejected upload by what the sender saw", () => {
+  const alert = Object.assign(
+    new Error("C0F2:error:0A0003FC:SSL routines:ssl3_read_bytes:ssl/tls alert bad record mac:SSL alert number 20"),
+    { code: "ERR_SSL_SSL/TLS_ALERT_BAD_RECORD_MAC" },
+  );
+  // The alert means the server refused the stream, whether or not the sender had finished writing.
+  assert.equal(uploadRejected(alert, false), true);
+  assert.equal(uploadRejected(alert, true), true);
+  const pipe = Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+  assert.equal(uploadRejected(pipe, false), true);
+  assert.equal(uploadRejected(pipe, true), false);
+  const reset = Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+  assert.equal(uploadRejected(reset, false), true);
+  assert.equal(uploadRejected(reset, true), false);
+  assert.equal(uploadRejected(new Error("Claude Code upstream request timed out"), false), false);
+  assert.equal(uploadRejected(Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }), false), false);
+  assert.equal(uploadRejected("nope", false), false);
 });

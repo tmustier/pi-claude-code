@@ -120,6 +120,27 @@ const STRIPPED_RESPONSE_HEADERS = new Set(["connection", "transfer-encoding", "s
 // first 1 s SYN retransmit when IPv6 returns EHOSTUNREACH on IPv4-only Wi-Fi.
 const UPSTREAM_AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT_MS = 5_000;
 
+// agent-default (not a user rule): 2026-12-26
+// How many times one turn's request is sent again after Anthropic's end rejects the upload.
+// Measured on the connection that prompted this, with 20 MB requests: 10 of 150 were rejected
+// on the first attempt, and 1 of 150 on all three. Pi's own retry still covers what is left.
+const UPLOAD_RESEND_LIMIT = 2;
+
+/**
+ * Whether a failed upstream request can be sent again unchanged, because the server cannot have
+ * acted on it. A network that corrupts bytes on the way makes the server's TLS layer reject the
+ * stream ("bad record mac") and close the connection, which the sender sees as that alert or, if
+ * it was still writing, as a broken pipe or a reset. In each case the request never arrived whole.
+ * A connection that drops after the whole request was written is different: the server may be
+ * working on it, so that failure is left to the caller.
+ */
+export function uploadRejected(error: unknown, bodyWritten: boolean): boolean {
+  if (!(error instanceof Error)) return false;
+  const code = String((error as { code?: unknown }).code ?? "");
+  if (code.includes("BAD_RECORD_MAC") || /bad record mac/iu.test(error.message)) return true;
+  return !bodyWritten && (code === "EPIPE" || code === "ECONNRESET");
+}
+
 type UpstreamRequestOptions = https.RequestOptions & {
   autoSelectFamilyAttemptTimeout?: number;
 };
@@ -158,6 +179,8 @@ export class TurnRelay {
   failure?: string;
   /** The upstream request failed before Anthropic sent a response status. */
   upstreamFailed = false;
+  /** How many times this turn's request was sent again after its upload was rejected. */
+  resends = 0;
   errorBody = Buffer.alloc(0);
   originalRequestBody?: Buffer;
   requestBody?: Buffer;
@@ -224,6 +247,7 @@ export class TurnRelay {
     this.requestId = undefined;
     this.failure = undefined;
     this.upstreamFailed = false;
+    this.resends = 0;
     this.errorBody = Buffer.alloc(0);
     this.originalRequestBody = undefined;
     this.requestBody = undefined;
@@ -353,19 +377,32 @@ export class TurnRelay {
         autoSelectFamilyAttemptTimeout: UPSTREAM_AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT_MS,
       };
       this.forwarded = true;
-      upstreamRequest = transport.request(requestOptions);
-      this.sockets.add(upstreamRequest);
-      upstreamRequest.once("timeout", () => {
-        const error = new Error("Claude Code upstream request timed out");
-        upstreamResponse?.destroy(error);
-        upstreamRequest?.destroy(error);
-      });
-
-      upstreamResponse = await new Promise<http.IncomingMessage>((resolve, reject) => {
-        upstreamRequest!.once("response", resolve);
-        upstreamRequest!.once("error", reject);
-        upstreamRequest!.end(body);
-      });
+      for (;;) {
+        const attempt = transport.request(requestOptions);
+        upstreamRequest = attempt;
+        this.sockets.add(attempt);
+        attempt.once("timeout", () => {
+          const error = new Error("Claude Code upstream request timed out");
+          upstreamResponse?.destroy(error);
+          attempt.destroy(error);
+        });
+        try {
+          upstreamResponse = await new Promise<http.IncomingMessage>((resolve, reject) => {
+            attempt.once("response", resolve);
+            attempt.once("error", reject);
+            attempt.end(body);
+          });
+          break;
+        } catch (error) {
+          this.sockets.delete(attempt);
+          attempt.destroy();
+          const again =
+            !this.cancelled && this.resends < UPLOAD_RESEND_LIMIT && uploadRejected(error, attempt.writableFinished);
+          if (!again) throw error;
+          // The same bytes on a new connection: nothing about the turn has changed.
+          this.resends += 1;
+        }
+      }
       this.sockets.add(upstreamResponse);
       this.status = upstreamResponse.statusCode;
       this.requestId =
